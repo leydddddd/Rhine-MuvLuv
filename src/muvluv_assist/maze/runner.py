@@ -86,7 +86,7 @@ _ACTIVE_MAZE_PHASE_MAP: dict[str, ScreenState] = {
     "RelicSelection": ScreenState.SELECT_RELIC,
     "ItemSelection": ScreenState.SELECT_RELIC,
     "Shop": ScreenState.SHOP,
-    "Workshop": ScreenState.SHOP,
+    "Workshop": ScreenState.WORKSHOP,
     "EncounterDecision": ScreenState.EVENT,
     "EncounterOutcome": ScreenState.EVENT,
     "SearchResults": ScreenState.SEARCH_RESULTS,
@@ -1356,7 +1356,7 @@ class MazeRunner:
     ) -> str:
         ui_match = self._tick_ui_match
         if ui_match is not None:
-            for exit_key in ("leave", "back", "popup_close", "done", "next"):
+            for exit_key in ("leave", "back", "popup_close", "done", "next", "finish_crafting"):
                 if exit_key in ui_match.buttons:
                     clicked, btn_src = self._click_ui_key(
                         hwnd, exit_key, SUPPORT_LEAVE_PT, client_size
@@ -1368,7 +1368,7 @@ class MazeRunner:
                         f"[MemoryDB/{btn_src}] Workshop -> {exit_key}"
                     )
                     return f"Workshop -> {exit_key}"
-            for raw_txt in ("leave", "exit", "back", "close", "done", "cancel"):
+            for raw_txt in ("leave", "exit", "back", "close", "done", "cancel", "finish_crafting"):
                 if raw_txt in ui_match.raw_by_text:
                     pt = ui_match.raw_by_text[raw_txt]
                     if hasattr(self.input_ctrl, "click_button"):
@@ -2140,6 +2140,9 @@ class MazeRunner:
             ),
             ScreenState.SHOP: lambda: self._handle_shop(
                 obs, bgr, info.hwnd, client_size, get_bgr=_ensure_bgr, location=location
+            ),
+            ScreenState.WORKSHOP: lambda: self._handle_workshop(
+                info.hwnd, client_size
             ),
             ScreenState.SUPPORT_TYPE: lambda: self._handle_support(
                 obs, bgr, info.hwnd, client_size, get_bgr=_ensure_bgr

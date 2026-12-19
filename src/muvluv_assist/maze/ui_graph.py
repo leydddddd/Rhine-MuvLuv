@@ -445,6 +445,8 @@ def resolve_ui_graph(
             _setdefault_btn("quest_exercises", (x, y), raw_path)
         elif name == "mainquest" or "questtop/container/mainquest" in path:
             _setdefault_btn("quest_main", (x, y), raw_path)
+        elif txt == "finish crafting":
+            _setdefault_btn("finish_crafting", (x, y), raw_path)
         elif (
             "scale button variant mainqueststandby" in name
             or "scale button variant mainqueststandby" in path
