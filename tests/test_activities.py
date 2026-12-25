@@ -1096,3 +1096,73 @@ def test_activities_runner_routes_from_sim_hub_and_blocks_combat(
         assert inp_c.canonical_points == []
     finally:
         logger_c.close()
+
+
+def test_activities_do_all_retry_cap_and_unreachable_stall(
+    tmp_path: Path, ocr_engine: OcrEngine, monkeypatch: pytest.MonkeyPatch
+):
+    from muvluv_assist.maze.states import ScreenObservation, ScreenState
+
+    # 1. Non-responsive Do All (VolunteerBulkActivityWindow never opens) stops cleanly after 3 attempts
+    win_ctrl = FakeWindowController([_make_blank_frame()] * 25)
+    inp = ScriptedBridgeInput(
+        [_volunteer_ui()],
+        state_sequence=[
+            {"ok": True, "extracurricular": {"done_count": 0, "doing_count": 1, "unset_count": 2}}
+        ],
+    )
+    cfg = AppConfig(
+        window=WindowConfig(screenshot_interval_sec=0.0),
+        extracurricular=ExtracurricularConfig(
+            enabled=True, collect_all=False, do_all=True, idle_mining_collect=False
+        ),
+    )
+    logger = AssistLogger(tmp_path / "logs_do_all_cap")
+    try:
+        runner = ExtracurricularRunner(
+            cfg,
+            win_ctrl,
+            inp,
+            ocr_engine,
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        summary = runner.run(max_steps=30)
+        assert runner.stopped is True
+        assert runner.done_extracurricular is True
+        assert summary == {"collected": 0, "dispatched": 0, "idle_collected": 0}
+        # 3 Do All clicks (1300, 870) + 1 Close click (620, 870)
+        assert inp.canonical_points.count((1300, 870)) == 3
+        assert inp.canonical_points[-1] == (620, 870)
+
+        # 2. UNREACHABLE unexpected state accumulates stall timer via _check_stall
+        now_t = [0.0]
+        monkeypatch.setattr(
+            "muvluv_assist.activities.runner.classify_screen",
+            lambda *_a, **_kw: ScreenObservation(state=ScreenState.SIM_HUB, header_text="Unmapped"),
+        )
+        r_u = ExtracurricularRunner(
+            AppConfig(
+                window=WindowConfig(screenshot_interval_sec=0.0),
+                runner=RunnerConfig(stall_timeout_sec=10.0),
+            ),
+            FakeWindowController([_make_blank_frame()] * 4),
+            RecordingInput(),
+            ocr_engine,
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+            monotonic_fn=lambda: now_t[0],
+        )
+        assert r_u.step_once() == "WAIT"
+        assert r_u.unknown_since == 0.0
+        now_t[0] = 6.0
+        assert r_u.step_once() == "WAIT"
+        now_t[0] = 11.0
+        assert r_u.step_once() == "STOP"
+        assert r_u.stopped is True
+        assert r_u.aborted is True
+    finally:
+        logger.close()
+

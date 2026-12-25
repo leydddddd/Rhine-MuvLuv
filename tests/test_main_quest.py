@@ -762,3 +762,74 @@ def test_main_quest_scenario_resets_skip_toggle_once_after_8s_wait(tmp_path: Pat
     finally:
         logger.close()
 
+
+def test_main_quest_difficulty_swap_and_unreachable_stall_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from muvluv_assist.maze.states import ScreenObservation, ScreenState
+
+    # 1. Indeterminate difficulty_swap past _MID_SWAP_STALL_SEC accumulates stall timer and stops
+    cfg = AppConfig(
+        main_quest=MainQuestConfig(mode="hard"),
+        runner=RunnerConfig(stall_timeout_sec=10.0),
+    )
+    clock = FakeClock(start=0.0)
+    inp = SpyBridgeInput(
+        ui_sequence=[_main_quest_ui(difficulty=None)],
+        state_sequence=[_mq_state()],
+    )
+    logger = AssistLogger(log_dir=tmp_path / "mq_swap_stall")
+    try:
+        runner = MainQuestRunner(
+            cfg,
+            FakeWindowController(),  # type: ignore[arg-type]
+            inp,  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock,
+        )
+        assert runner.step_once() == "WAIT"  # starts _diff_swap_started_at=0.0
+        clock.now = 11.0  # > _MID_SWAP_STALL_SEC (10.0) -> starts unknown_since=11.0
+        assert runner.step_once() == "WAIT"
+        assert runner.unknown_since == 11.0
+        clock.now = 22.0  # 22.0 - 11.0 >= stall_timeout_sec (10.0) -> STOP
+        assert runner.step_once() == "STOP"
+        assert runner.stopped is True
+        assert runner.aborted is True
+
+        # 2. UNREACHABLE unexpected state also times out via _check_stall
+        clock2 = FakeClock(start=0.0)
+        monkeypatch.setattr(
+            "muvluv_assist.main_quest.runner.classify_screen",
+            lambda *_a, **_kw: ScreenObservation(state=ScreenState.SIM_HUB, header_text="Unmapped"),
+        )
+        from PIL import Image
+
+        class _FrameWinCtrl(FakeWindowController):
+            def capture_rgb(self, _hwnd: int):
+                return Image.new("RGB", CANONICAL_SIZE, (16, 36, 92))
+
+        class _EmptyInput:
+            def click_client(self, *_a):
+                return True
+
+        r_u = MainQuestRunner(
+            cfg,
+            _FrameWinCtrl(),  # type: ignore[arg-type]
+            _EmptyInput(),  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=clock2.sleep,
+            monotonic_fn=clock2,
+        )
+        assert r_u.step_once() == "WAIT"
+        assert r_u.unknown_since == 0.0
+        clock2.now = 11.0
+        assert r_u.step_once() == "STOP"
+        assert r_u.stopped is True
+        assert r_u.aborted is True
+    finally:
+        logger.close()
+
+

@@ -120,6 +120,7 @@ class DailyRoutineRunner:
         target_nodes: set[str] | frozenset[str],
         *,
         max_steps: int = 12,
+        max_wait_polls: int = 60,
     ) -> bool:
         """Route via `ScreenNavigator` toward `target_nodes`, aborting on active-run barriers."""
         interval = float(getattr(self.cfg.window, "screenshot_interval_sec", 0.0) or 0.0)
@@ -127,6 +128,13 @@ class DailyRoutineRunner:
         self._navigator.reset()
         last_location: ResolvedLocation | None = None
         steps = 0
+        wait_polls = 0
+
+        def _abort_wait(reason: str) -> bool:
+            self.logger.status(f"[Daily | Nav] {reason} -> aborting remaining phases")
+            self._stop_requested = True
+            self.stopped = True
+            return False
 
         while steps < max_steps:
             if self._poll_hotkeys() == "STOP" or self._is_cancelled():
@@ -138,8 +146,14 @@ class DailyRoutineRunner:
 
             info = self.window_ctrl.find_window()
             if info is None:
-                # Headless / mock tests without a live window must not falsely abort.
-                return True
+                wait_polls += 1
+                if wait_polls >= max_wait_polls:
+                    return _abort_wait(
+                        f"Game window missing after {wait_polls} polls during phase transition"
+                    )
+                if interval > 0:
+                    self._sleep(interval)
+                continue
 
             live_state: dict[str, Any] | None = None
             ui_payload: dict[str, Any] | None = None
@@ -169,8 +183,14 @@ class DailyRoutineRunner:
             if location.node_id is None and not location.in_transition:
                 rgb_img = self.window_ctrl.capture_rgb(info.hwnd)
                 if rgb_img is None and ui_payload is None:
-                    # Headless / capture-unavailable mock with no live bridge.
-                    return True
+                    wait_polls += 1
+                    if wait_polls >= max_wait_polls:
+                        return _abort_wait(
+                            f"Capture and UI bridge unavailable after {wait_polls} polls during phase transition"
+                        )
+                    if interval > 0:
+                        self._sleep(interval)
+                    continue
                 if rgb_img is not None:
                     obs = classify_screen(pil_to_bgr(rgb_img), self.ocr)
                     location = self._nav_graph.resolve_location(
@@ -195,7 +215,14 @@ class DailyRoutineRunner:
             else:
                 rgb_img = self.window_ctrl.capture_rgb(info.hwnd)
                 if rgb_img is None and ui_payload is None:
-                    return True
+                    wait_polls += 1
+                    if wait_polls >= max_wait_polls:
+                        return _abort_wait(
+                            f"Capture and UI bridge unavailable after {wait_polls} polls during phase transition"
+                        )
+                    if interval > 0:
+                        self._sleep(interval)
+                    continue
                 client_size = (
                     (rgb_img.width, rgb_img.height) if rgb_img is not None else (1920, 1013)
                 )
@@ -217,6 +244,16 @@ class DailyRoutineRunner:
                 self._stop_requested = True
                 self.stopped = True
                 return False
+
+            if nav_res.status == NavStatus.WAIT:
+                wait_polls += 1
+                if wait_polls >= max_wait_polls:
+                    return _abort_wait(
+                        f"Timed out waiting on transition after {wait_polls} polls ({nav_res.action})"
+                    )
+                if interval > 0:
+                    self._sleep(interval)
+                continue
 
             if nav_res.status == NavStatus.STEPPED:
                 self.logger.status(f"[Daily | Nav] {nav_res.action}")
@@ -286,8 +323,14 @@ class DailyRoutineRunner:
             else runner.run(max_steps=max_steps_per_phase)
         )
         self._active_runner = None
-        if self._is_cancelled():
-            self.logger.status(f"[Daily] Cancelled during {phase_key} -> halting")
+        aborted = bool(getattr(runner, "aborted", False))
+        if self._is_cancelled() or aborted:
+            if aborted:
+                self._stop_requested = True
+                self.stopped = True
+                self.logger.status(f"[Daily] {phase_key} aborted (stall/stuck) -> halting")
+            else:
+                self.logger.status(f"[Daily] Cancelled during {phase_key} -> halting")
         else:
             self.completed_phases.append(phase_key)
         return runs
@@ -332,8 +375,14 @@ class DailyRoutineRunner:
                     results["idle_mining"] = {
                         "idle_collected": int(act_summary.get("idle_collected", 0)),
                     }
-                if self._is_cancelled():
-                    self.logger.status("[Daily] Cancelled during Activities -> halting")
+                act_aborted = bool(getattr(act_runner, "aborted", False))
+                if self._is_cancelled() or act_aborted:
+                    if act_aborted:
+                        self._stop_requested = True
+                        self.stopped = True
+                        self.logger.status("[Daily] Activities aborted (stall/stuck) -> halting")
+                    else:
+                        self.logger.status("[Daily] Cancelled during Activities -> halting")
                 else:
                     if self.cfg.daily.run_extracurricular:
                         self.completed_phases.append("extracurricular")

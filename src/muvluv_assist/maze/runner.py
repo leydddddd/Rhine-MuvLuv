@@ -70,6 +70,7 @@ _NEXT_CTA_PT: tuple[int, int] = (1720, 935)
 _TITLE_TOUCH_PT: tuple[int, int] = (960, 870)
 _SIGNIN_CLOSE_PT: tuple[int, int] = (960, 760)
 _MAZE_MODE_NORMAL_PT: tuple[int, int] = (720, 500)
+_MAX_COMBAT_SKIP_CLICKS = 20
 
 _NON_MAZE_BACKOUT_STATES = frozenset(
     {
@@ -213,6 +214,8 @@ class MazeRunner:
         self.unknown_since: float | None = None
         self.paused: bool = False
         self.stopped: bool = False
+        self.aborted: bool = False
+        self._stall_checked_this_tick: bool = False
 
         self._prev_bgr: np.ndarray | None = None
         self._prev_key_down: dict[int, bool] = {}
@@ -227,16 +230,19 @@ class MazeRunner:
         self._last_min_hp_pct: int | None = None
         self._run_completion_pending: bool = False
         self._tuneup_done_for_run: bool = False
+        self._tuneup_fail_count: int = 0
         self._run_battles_won: int = 0
         self._in_battle_this_step: bool = False
         self._pending_give_up_confirm: bool = False
         self._area_adjust_steps: int = 0
         self._combat_wait_logged: bool = False
+        self._combat_skip_clicks: int = 0
         self._combat_skip_log_count: int = 0
         self._unknown_wait_logged: bool = False
         self._window_missing_logged: bool = False
         self._capture_failed_logged: bool = False
         self._empty_route_polls: int = 0
+        self._empty_route_retries: int = 0
         self._last_action_key: tuple[ScreenState, str] | None = None
         self._same_action_count: int = 0
         self._progression_target_area: int | None = (
@@ -335,6 +341,7 @@ class MazeRunner:
         return self._click(hwnd, fallback_pt, client_size), src
 
     def _check_stall(self, now: float, rgb_img: Any | None, tag: str) -> bool:
+        self._stall_checked_this_tick = True
         if self.unknown_since is None:
             self.unknown_since = now
             return False
@@ -350,6 +357,7 @@ class MazeRunner:
         self.logger.status(
             f"[Run #{self.run_num}] Stalled on {tag.upper()} for {elapsed:.1f}s ({note}) -> stopping"
         )
+        self.aborted = True
         self.stopped = True
         return True
 
@@ -578,6 +586,7 @@ class MazeRunner:
                         f"[Run #{self.run_num} | Area {self._area_str()}] Start Area "
                         f"adjustment exceeded {self._max_area_adjust_steps} steps ({note}) -> stopping"
                     )
+                    self.aborted = True
                     self.stopped = True
                     return "STOP"
                 arrow_key = "arrow_right" if obs.area < target_area else "arrow_left"
@@ -621,6 +630,7 @@ class MazeRunner:
     ) -> str:
         self._area_adjust_steps = 0
         self._last_skip_click_at = None
+        self._combat_skip_clicks = 0
         self._combat_skip_log_count = 0
         self._last_min_hp_pct = None
         self._reset_auto_give_up_state()
@@ -634,6 +644,35 @@ class MazeRunner:
         )
         return "Quest Prep -> Explore"
 
+    def _record_combat_skip_or_stop(
+        self,
+        hwnd: int,
+        get_rgb: Callable[[], Any | None] | None,
+    ) -> str:
+        self._combat_skip_clicks += 1
+        if self._combat_skip_clicks >= _MAX_COMBAT_SKIP_CLICKS:
+            stall_img = get_rgb() if get_rgb is not None else None
+            if stall_img is None and hasattr(self.window_ctrl, "capture_rgb"):
+                try:
+                    stall_img = self.window_ctrl.capture_rgb(hwnd)
+                except Exception:
+                    stall_img = None
+            if stall_img is not None:
+                stall_path = self.logger.save_stall_frame(stall_img, "maze_stuck_combat")
+                self.logger.status(
+                    f"[Run #{self.run_num} | Area {self._area_str()}] Stuck clicking Combat SKIP "
+                    f"{self._combat_skip_clicks}x (saved {stall_path.name}) -> stopping"
+                )
+            else:
+                self.logger.status(
+                    f"[Run #{self.run_num} | Area {self._area_str()}] Stuck clicking Combat SKIP "
+                    f"{self._combat_skip_clicks}x -> stopping"
+                )
+            self.aborted = True
+            self.stopped = True
+            return "STOP"
+        return "Combat -> SKIP"
+
     def _handle_combat(
         self,
         bgr: np.ndarray | None,
@@ -642,11 +681,13 @@ class MazeRunner:
         now: float,
         *,
         get_bgr: Callable[[], np.ndarray | None] | None = None,
+        get_rgb: Callable[[], Any | None] | None = None,
     ) -> str:
         if self.cfg.combat.auto_skip:
             if isinstance(self._tick_live_state, dict):
                 raw_outcome = self._tick_live_state.get("last_battle_outcome")
                 if str(raw_outcome or "").strip():
+                    self._combat_skip_clicks = 0
                     self._combat_skip_log_count = 0
                     if not self._combat_wait_logged:
                         self._combat_wait_logged = True
@@ -676,7 +717,7 @@ class MazeRunner:
                             prefix,
                             f"[{prefix}] [MemoryDB] Combat -> skipped via Direct Bridge",
                         )
-                        return "Combat -> SKIP"
+                        return self._record_combat_skip_or_stop(hwnd, get_rgb)
                 except Exception as exc:
                     self.logger.debug(
                         f"[Run #{self.run_num} | Area {self._area_str()}] Direct Bridge battle skip failed: {exc}"
@@ -711,7 +752,7 @@ class MazeRunner:
                             prefix,
                             f"[{prefix}] [{btn_src}] Combat -> clicked SKIP",
                         )
-                        return "Combat -> SKIP"
+                        return self._record_combat_skip_or_stop(hwnd, get_rgb)
                 self.logger.debug(
                     f"[Run #{self.run_num}] Combat SKIP cooldown active -> waiting"
                 )
@@ -733,6 +774,7 @@ class MazeRunner:
         get_bgr: Callable[[], np.ndarray | None] | None = None,
     ) -> str:
         self._last_skip_click_at = None
+        self._combat_skip_clicks = 0
         self._combat_skip_log_count = 0
         self._last_battle_at = self._monotonic()
         next_pt = (
@@ -758,6 +800,7 @@ class MazeRunner:
         client_size: tuple[int, int],
     ) -> str:
         self._last_skip_click_at = None
+        self._combat_skip_clicks = 0
         self._combat_skip_log_count = 0
         if self.cfg.combat.on_defeat == "stop":
             self.logger.status(
@@ -1009,6 +1052,7 @@ class MazeRunner:
         client_size: tuple[int, int],
         *,
         get_bgr: Callable[[], np.ndarray | None] | None = None,
+        get_rgb: Callable[[], Any | None] | None = None,
     ) -> str:
         target_battles = int(self.cfg.route.auto_give_up_after_battles)
         if target_battles > 0 and self._run_battles_won >= target_battles:
@@ -1039,6 +1083,7 @@ class MazeRunner:
                 return "WAIT"
             self._pending_give_up_confirm = True
             self._empty_route_polls = 0
+            self._empty_route_retries = 0
             self.logger.status(
                 f"[Run #{self.run_num} | Area {self._area_str()} | {self._prog_str()}] "
                 f"[{btn_src}] Auto Give Up triggered (battles_won={self._run_battles_won} >= target={target_battles}) -> clicking Suspend"
@@ -1070,6 +1115,7 @@ class MazeRunner:
             if not clicked:
                 return "WAIT"
             self._empty_route_polls = 0
+            self._empty_route_retries = 0
             if is_battle:
                 self._last_battle_at = self._monotonic()
             live_min_hp = live_maze.get("min_hp_pct")
@@ -1224,6 +1270,7 @@ class MazeRunner:
                             if not clicked:
                                 return "WAIT"
                             self._empty_route_polls = 0
+                            self._empty_route_retries = 0
                             opt_labels = [
                                 str(o.get("type") or o.get("card_name") or "?")
                                 for o in route_opts
@@ -1250,6 +1297,7 @@ class MazeRunner:
                         if not clicked:
                             return "WAIT"
                         self._empty_route_polls = 0
+                        self._empty_route_retries = 0
                         if is_battle:
                             self._last_battle_at = self._monotonic()
                         self.logger.status(
@@ -1295,6 +1343,23 @@ class MazeRunner:
             )
             if self._empty_route_polls < required_polls:
                 return "WAIT"
+            self._empty_route_retries += 1
+            if self._empty_route_retries >= 6:
+                stall_img = get_rgb() if get_rgb is not None else None
+                if stall_img is not None:
+                    stall_path = self.logger.save_stall_frame(stall_img, "maze_route_stalled")
+                    self.logger.status(
+                        f"[Run #{self.run_num} | Area {self._area_str()}] Route selection stalled "
+                        f"after {self._empty_route_retries} empty fallback retries (saved {stall_path.name}) -> stopping"
+                    )
+                else:
+                    self.logger.status(
+                        f"[Run #{self.run_num} | Area {self._area_str()}] Route selection stalled "
+                        f"after {self._empty_route_retries} empty fallback retries -> stopping"
+                    )
+                self.aborted = True
+                self.stopped = True
+                return "STOP"
             clicked, btn_src = self._click_ui_key(
                 hwnd, "select_route", ROUTE_SELECT_BTN_PT, client_size
             )
@@ -1307,6 +1372,7 @@ class MazeRunner:
             return "Route -> fallback Select Route"
 
         self._empty_route_polls = 0
+        self._empty_route_retries = 0
         if not chosen.is_selected:
             if not self._click(hwnd, chosen.center_xy, client_size):
                 return "WAIT"
@@ -1699,6 +1765,7 @@ class MazeRunner:
             not self._is_dry_run()
             and self._tuneup_done_for_run
             and self._tick_ui_match is not None
+            and "modal_ok" not in self._tick_ui_match.buttons
             and "popup_close" not in self._tick_ui_match.buttons
             and "done" in self._tick_ui_match.buttons
         ):
@@ -1766,9 +1833,24 @@ class MazeRunner:
         confirm_text = self.ocr.read_text(
             crop_canonical(frame_bgr, TUNEUP_EXIT_CONFIRM_BODY_BOX)
         ).lower()
-        if "remaining" in confirm_text or "carried over" in confirm_text or "quit with" in confirm_text:
+        confirm_modal_ui = (
+            self._tuneup_done_for_run
+            and self._tick_ui_match is not None
+            and "modal_ok" in self._tick_ui_match.buttons
+        )
+        if (
+            confirm_modal_ui
+            or "remaining" in confirm_text
+            or "carried over" in confirm_text
+            or "quit with" in confirm_text
+        ):
+            confirm_key = (
+                "modal_ok"
+                if (self._tick_ui_match is not None and "modal_ok" in self._tick_ui_match.buttons)
+                else "popup_close"
+            )
             clicked, btn_src = self._click_ui_key(
-                hwnd, "popup_close", TUNEUP_EXIT_CONFIRM_OK_PT, client_size
+                hwnd, confirm_key, TUNEUP_EXIT_CONFIRM_OK_PT, client_size
             )
             if not clicked:
                 return "WAIT"
@@ -1792,13 +1874,32 @@ class MazeRunner:
         if self.stopped:
             self._update_panel("STOPPED")
             return "STOP"
-        self._tuneup_done_for_run = True
         if remaining_ore >= 0:
+            self._tuneup_done_for_run = True
+            self._tuneup_fail_count = 0
             self.current_ore = remaining_ore
+            self.logger.status(
+                f"[Run #{self.run_num} | Tune-up] Session finished (remaining Ore={remaining_ore})"
+            )
+            return f"Tune-up complete (ore={remaining_ore})"
+
+        self._tuneup_fail_count += 1
+        if self._tuneup_fail_count >= 3:
+            clicked, _btn_src = self._click_ui_key(hwnd, "done", TUNEUP_DONE_PT, client_size)
+            self.logger.status(
+                f"[Run #{self.run_num} | Tune-up] Session failed {self._tuneup_fail_count}x "
+                f"(remaining Ore=-1) -> {'clicking Done & ' if clicked else ''}stopping cleanly"
+            )
+            self._tuneup_done_for_run = True
+            self.aborted = True
+            self.stopped = True
+            return "STOP"
+
         self.logger.status(
-            f"[Run #{self.run_num} | Tune-up] Session finished (remaining Ore={remaining_ore})"
+            f"[Run #{self.run_num} | Tune-up] Session failed to read Ore "
+            f"(attempt {self._tuneup_fail_count}/3) -> retrying"
         )
-        return f"Tune-up complete (ore={remaining_ore})"
+        return "WAIT"
 
     def _delegate_to_navigator(
         self,
@@ -1818,6 +1919,7 @@ class MazeRunner:
                 f"[Run #{self.run_num} | Nav] Blocked in active run "
                 f"(node={location.node_id!r}, state={location.screen_state.value}) -> stopping cleanly"
             )
+            self.aborted = True
             self.stopped = True
             return "STOP"
         if nav_res.status == NavStatus.STEPPED:
@@ -1841,12 +1943,14 @@ class MazeRunner:
                 self.logger.status(
                     f"[Run #{self.run_num} | Nav] Stuck ({nav_res.action}) -> stopping"
                 )
+            self.aborted = True
             self.stopped = True
             return "STOP"
         return None
 
     def step_once(self) -> str:
         """Poll hotkeys, capture and classify one frame, and perform at most one FSM action."""
+        self._stall_checked_this_tick = False
         self._poll_hotkeys()
         if self.stopped:
             self._update_panel("STOPPED")
@@ -2224,20 +2328,17 @@ class MazeRunner:
             self._run_battles_won += 1
             self._in_battle_this_step = False
 
-        if not (
-            obs.state == ScreenState.LOBBY
-            and self.cfg.start_area.mode in ("fixed", "progression")
-            and obs.area is None
-        ):
-            self.unknown_since = None
         self._unknown_wait_logged = False
         if obs.state != ScreenState.COMBAT:
             self._combat_wait_logged = False
+            self._combat_skip_clicks = 0
             self._combat_skip_log_count = 0
         if obs.state != ScreenState.SELECT_ROUTE:
             self._empty_route_polls = 0
+            self._empty_route_retries = 0
         if obs.state != ScreenState.TUNE_UP:
             self._tuneup_done_for_run = False
+            self._tuneup_fail_count = 0
 
         self._update_context_from_obs(obs)
         self._update_panel(obs.state.value)
@@ -2273,7 +2374,7 @@ class MazeRunner:
             ),
             ScreenState.QUEST_PREP: lambda: self._handle_quest_prep(info.hwnd, client_size),
             ScreenState.COMBAT: lambda: self._handle_combat(
-                bgr, info.hwnd, client_size, now, get_bgr=_ensure_bgr
+                bgr, info.hwnd, client_size, now, get_bgr=_ensure_bgr, get_rgb=_ensure_rgb
             ),
             ScreenState.VICTORY: lambda: self._handle_victory(
                 bgr, info.hwnd, client_size, get_bgr=_ensure_bgr
@@ -2283,7 +2384,7 @@ class MazeRunner:
                 bgr, info.hwnd, client_size, get_bgr=_ensure_bgr, location=location
             ),
             ScreenState.SELECT_ROUTE: lambda: self._handle_select_route(
-                bgr, info.hwnd, client_size, get_bgr=_ensure_bgr
+                bgr, info.hwnd, client_size, get_bgr=_ensure_bgr, get_rgb=_ensure_rgb
             ),
             ScreenState.EVENT: lambda: self._handle_event(
                 bgr, info.hwnd, client_size, get_bgr=_ensure_bgr
@@ -2337,6 +2438,8 @@ class MazeRunner:
                 return "WAIT"
         else:
             action_result = handler()
+        if not self._stall_checked_this_tick:
+            self.unknown_since = None
         if action_result in ("WAIT", "STOP", "PAUSED") or obs.state in (
             ScreenState.COMBAT,
             ScreenState.TUNE_UP,
@@ -2372,6 +2475,7 @@ class MazeRunner:
                     f"[Run #{self.run_num}] Stuck repeating {obs.state.value} ({action_result}) "
                     "25x -> stopping"
                 )
+            self.aborted = True
             self.stopped = True
             return "STOP"
         return action_result

@@ -2552,3 +2552,159 @@ def test_artifact_crystal_tuneup_mappings_and_no_cross_match():
     assert TuneUpSpender._match_live_option(rule_crystal, "Artifacts", [live_opts[0]]) is None
     assert TuneUpSpender._match_live_option(rule_base, "Artifacts", [live_opts[1]]) is None
 
+
+def test_issue1_unreadable_multiplier_early_abort_and_x1_tab_cache(
+    ocr_engine: OcrEngine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    dummy = np.zeros((1013, 1920, 3), dtype=np.uint8)
+
+    # 1. ensure_multiplier aborts in 2 clicks on consecutive empty reads ("") and logs warning
+    logger1 = AssistLogger(tmp_path / "empty_abort")
+    try:
+        rec1 = RecordingInput()
+        spender1 = TuneUpSpender(TuneUpConfig(), ocr_engine, rec1, logger1, settle_sec=0.0)
+        monkeypatch.setattr(spender1, "read_multiplier", lambda _bgr: "")
+        assert not spender1.ensure_multiplier("Max", 10, CANONICAL_SIZE, lambda: dummy, max_cycles=6)
+        assert len(rec1.clicks) == 2
+        status1 = (tmp_path / "empty_abort" / "status.log").read_text(encoding="utf-8")
+        assert "[WARNING]" in status1
+        assert "Multiplier unreadable ('?') after 2 cycle(s)" in status1
+    finally:
+        logger1.close()
+
+    # 2. run_spend_session with spend_mode='maximal', step_down_to_x1=True, and unreadable multiplier:
+    #    must NOT repeat 6-cycle Max or 6-cycle x1 loops across rules or _sweep_remaining_ore!
+    logger2 = AssistLogger(tmp_path / "session_unreadable")
+    try:
+        cfg2 = TuneUpConfig(
+            spend_mode="maximal",
+            step_down_to_x1=True,
+            sweep_type_gear_fallback=True,
+            use_tracker=False,
+            priority_queue=[
+                TuneUpRule(tab="Mining", item="Mining Rate (Funds)"),
+                TuneUpRule(tab="Mining", item="Mining Rate (Technical Report)"),
+                TuneUpRule(tab="Type Gear", sub_tab="Physical", item="Phys. Type Sensor"),
+            ],
+        )
+        rec2 = RecordingInput()
+        spender2 = TuneUpSpender(cfg2, ocr_engine, rec2, logger2, settle_sec=0.0)
+        monkeypatch.setattr(spender2, "read_ore", lambda _bgr: 120)
+        monkeypatch.setattr(spender2, "read_multiplier", lambda _bgr: "")
+        monkeypatch.setattr(
+            spender2,
+            "_navigate_tab",
+            lambda target, frame, assumed, hwnd, csize, cap: (frame, target, True),
+        )
+        monkeypatch.setattr(
+            spender2,
+            "_navigate_subtab",
+            lambda sub_tab, frame, assumed, hwnd, csize, cap: (frame, sub_tab),
+        )
+        monkeypatch.setattr(spender2, "inspect_cards", lambda _bgr: [])
+        rem = spender2.run_spend_session(11, CANONICAL_SIZE, lambda: dummy)
+        assert rem == 120
+        cycle_clicks = [xy for _, xy, _ in rec2.clicks if xy == TUNEUP_MULT_CYCLE_PT]
+        assert len(cycle_clicks) == 2
+        assert rec2.clicks[-1][1] == TUNEUP_DONE_PT
+    finally:
+        logger2.close()
+
+    # 3. When Max fails (x10 only) AND x1 also fails/stays unreadable on a tab, (tab, "x1") is cached
+    #    so subsequent rules / sweep subtabs on that tab do not repeat x1 cycles.
+    logger3 = AssistLogger(tmp_path / "tab_x1_cache")
+    try:
+        cfg3 = TuneUpConfig(
+            spend_mode="maximal",
+            step_down_to_x1=True,
+            sweep_type_gear_fallback=True,
+            use_tracker=False,
+            priority_queue=[
+                TuneUpRule(tab="Type Gear", sub_tab="Physical", item="Phys. Type Sensor"),
+                TuneUpRule(tab="Type Gear", sub_tab="EN", item="EN Type Sensor"),
+            ],
+        )
+        rec3 = RecordingInput()
+        spender3 = TuneUpSpender(cfg3, ocr_engine, rec3, logger3, settle_sec=0.0)
+        monkeypatch.setattr(spender3, "read_ore", lambda _bgr: 120)
+        monkeypatch.setattr(spender3, "read_multiplier", lambda _bgr: "x10")
+        monkeypatch.setattr(
+            spender3,
+            "_navigate_tab",
+            lambda target, frame, assumed, hwnd, csize, cap: (frame, target, True),
+        )
+        monkeypatch.setattr(
+            spender3,
+            "_navigate_subtab",
+            lambda sub_tab, frame, assumed, hwnd, csize, cap: (frame, sub_tab),
+        )
+        monkeypatch.setattr(spender3, "inspect_cards", lambda _bgr: [])
+        rem3 = spender3.run_spend_session(12, CANONICAL_SIZE, lambda: dummy)
+        assert rem3 == 120
+        cycle_clicks3 = [xy for _, xy, _ in rec3.clicks if xy == TUNEUP_MULT_CYCLE_PT]
+        # 2 clicks on first rule for Max + 2 clicks on first rule for x1 = 4 total (EN + 3 sweep subtabs = 0!)
+        assert len(cycle_clicks3) == 4
+    finally:
+        logger3.close()
+
+
+def test_read_multiplier_ui_fallback_and_capture_transition_guard(tmp_path: Path):
+    # 1. read_multiplier checks live /ui button containing "magnification", ignores "Multiplier" label
+    class _UiMultInput:
+        def __init__(self, buttons: list[dict[str, object]]) -> None:
+            self._buttons = buttons
+
+        def get_state(self):
+            return {"ok": True, "maze": {"tuneup_store": {"active": True, "magnification": ""}}}
+
+        def get_ui(self):
+            return {"ok": True, "buttons": self._buttons}
+
+    class _FailOcr:
+        def read_text(self, _crop, enhance: bool = True) -> str:
+            return ""
+
+        def read_int(self, _crop) -> int | None:
+            return None
+
+    logger = AssistLogger(tmp_path / "ui_mult")
+    try:
+        inp_valid = _UiMultInput(
+            [
+                {"name": "MultiplierLabel", "path": "Header/Multiplier", "text": "Multiplier", "active": True},
+                {"name": "MagnificationBtn", "path": "Header/MagnificationButton", "text": "×10", "active": True},
+            ]
+        )
+        sp = TuneUpSpender(TuneUpConfig(), _FailOcr(), inp_valid, logger, settle_sec=0.0)  # type: ignore[arg-type]
+        assert sp.read_multiplier(None) == "x10"
+
+        inp_generic = _UiMultInput(
+            [{"name": "MagnificationBtn", "path": "Header/MagnificationButton", "text": "Multiplier", "active": True}]
+        )
+        sp_gen = TuneUpSpender(TuneUpConfig(), _FailOcr(), inp_generic, logger, settle_sec=0.0)  # type: ignore[arg-type]
+        assert sp_gen.read_multiplier(None) == ""
+
+        # 2. _capture must still settle & recapture on transition frame even when MemoryDB read_ore is available
+        class _MemInput:
+            def get_state(self):
+                return {"ok": True, "maze": {"tuneup_store": {"active": True, "ore": 250}}}
+
+        sleeps: list[float] = []
+        transition_frame = np.zeros((1013, 1920, 3), dtype=np.uint8)
+        settled_frame = _make_synthetic_tuneup_frame(ore=250, mult="x1", active_tab="Mining")
+        frames = iter([transition_frame, settled_frame])
+        sp_cap = TuneUpSpender(
+            TuneUpConfig(),
+            _FailOcr(),  # type: ignore[arg-type]
+            _MemInput(),  # type: ignore[arg-type]
+            logger,
+            settle_sec=0.45,
+            sleep_fn=sleeps.append,
+        )
+        got = sp_cap._capture(lambda: next(frames))
+        assert got is settled_frame
+        assert sleeps == [0.45]
+    finally:
+        logger.close()
+
+

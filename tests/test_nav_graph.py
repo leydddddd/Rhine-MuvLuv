@@ -926,3 +926,72 @@ def test_resolve_ui_graph_maze_lobby_and_stale_tuneup_guard() -> None:
     )
     assert m_legacy_tu.state == ScreenState.TUNE_UP
     assert m_legacy_tu.node_id == "MazeTuneUp"
+
+
+def test_screen_navigator_cooldown_wait_does_not_trigger_stuck(tmp_path: Path) -> None:
+    graph = NavigationGraph.load_default()
+    logger = _make_logger(tmp_path)
+    try:
+        class _CooldownToggleInput:
+            def __init__(self) -> None:
+                self.allow_click = False
+                self.clicks: list[str] = []
+
+            def click_button(
+                self,
+                path: str,
+                _fallback_xy: tuple[int, int] | None = None,
+                _client_size: tuple[int, int] | None = None,
+            ) -> bool:
+                if not self.allow_click:
+                    return False
+                self.clicks.append(path)
+                return True
+
+        inp = _CooldownToggleInput()
+        nav = ScreenNavigator(graph, inp, logger, max_same_edge_retries=2)
+        loc = ResolvedLocation(
+            node_id="Home",
+            screen_state=ScreenState.OUTSIDE_MAZE,
+            ui_match=UiNodeMatch(
+                state=ScreenState.OUTSIDE_MAZE,
+                node_id="Home",
+                buttons={"quest_tab": (1147, 946)},
+                button_paths={"quest_tab": "FooterUi/FooterFrame/QuestButtonContainer/QuestButton"},
+            ),
+        )
+        # 10 consecutive cooldown WAIT ticks must NEVER trigger STUCK
+        for _ in range(10):
+            res = nav.step_toward("QuestTop", loc, hwnd=101, client_size=CANONICAL_SIZE)
+            assert res.status == NavStatus.WAIT
+        assert inp.clicks == []
+
+        # Subsequent real clicks succeed up to max_same_edge_retries=2, then 3rd reports STUCK without extra click
+        inp.allow_click = True
+        assert nav.step_toward("QuestTop", loc, hwnd=101, client_size=CANONICAL_SIZE).status == NavStatus.STEPPED
+        assert nav.step_toward("QuestTop", loc, hwnd=101, client_size=CANONICAL_SIZE).status == NavStatus.STEPPED
+        assert nav.step_toward("QuestTop", loc, hwnd=101, client_size=CANONICAL_SIZE).status == NavStatus.STUCK
+        assert len(inp.clicks) == 2
+
+        # Modal unwind WAIT ticks also do not count toward STUCK
+        inp.allow_click = False
+        nav.reset()
+        modal_loc = ResolvedLocation(
+            node_id="ResultDefeat",
+            screen_state=ScreenState.DEFEAT,
+            window_stack=("RewardModalWindow",),
+            ui_match=UiNodeMatch(
+                state=ScreenState.DEFEAT,
+                node_id="ResultDefeat",
+                window_stack=("RewardModalWindow",),
+                buttons={"popup_close": (960, 900)},
+                button_paths={"popup_close": "RewardModalWindow/OkButton"},
+            ),
+        )
+        for _ in range(5):
+            assert nav.step_toward("QuestTop", modal_loc, hwnd=101, client_size=CANONICAL_SIZE).status == NavStatus.WAIT
+        inp.allow_click = True
+        assert nav.step_toward("QuestTop", modal_loc, hwnd=101, client_size=CANONICAL_SIZE).status == NavStatus.STEPPED
+    finally:
+        logger.close()
+

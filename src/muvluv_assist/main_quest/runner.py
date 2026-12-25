@@ -121,6 +121,8 @@ class MainQuestRunner:
         self.unknown_since: float | None = None
         self.paused: bool = False
         self.stopped: bool = False
+        self.aborted: bool = False
+        self._stall_checked_this_tick: bool = False
 
         self._prev_bgr: np.ndarray | None = None
         self._prev_key_down: dict[int, bool] = {}
@@ -254,6 +256,7 @@ class MainQuestRunner:
         return src
 
     def _check_stall(self, now: float, rgb_img: Image.Image | None, reason: str) -> bool:
+        self._stall_checked_this_tick = True
         if self.unknown_since is None:
             self.unknown_since = now
             return False
@@ -270,6 +273,7 @@ class MainQuestRunner:
             self.logger.status(
                 f"[MainQuest #{self.run_num}] Stall timeout ({elapsed:.1f}s, {reason}) -> stopping"
             )
+        self.aborted = True
         self.stopped = True
         return True
 
@@ -881,6 +885,7 @@ class MainQuestRunner:
                 f"[MainQuest #{self.run_num} | Nav] Blocked in active run "
                 f"(node={location.node_id!r}, state={location.screen_state.value}) -> stopping cleanly"
             )
+            self.aborted = True
             self.stopped = True
             return "STOP"
         if nav_res.status == NavStatus.STEPPED:
@@ -899,12 +904,14 @@ class MainQuestRunner:
                 self.logger.status(
                     f"[MainQuest #{self.run_num} | Nav] Stuck ({nav_res.action}) -> stopping"
                 )
+            self.aborted = True
             self.stopped = True
             return "STOP"
         return None
 
     def step_once(self) -> str:
         """Execute a single Bridge-first (or lazy capture -> classify) -> act cycle."""
+        self._stall_checked_this_tick = False
         if self.stopped:
             return "STOP"
 
@@ -1018,7 +1025,6 @@ class MainQuestRunner:
                 )
             return "WAIT"
 
-        self.unknown_since = None
         self._unknown_wait_logged = False
         if obs.state != ScreenState.COMBAT:
             self._combat_wait_logged = False
@@ -1077,6 +1083,8 @@ class MainQuestRunner:
                     return "STOP"
                 return "WAIT"
 
+        if not self._stall_checked_this_tick:
+            self.unknown_since = None
         if obs.state == ScreenState.COMBAT and action_result == "Combat -> SKIP":
             self._combat_skip_clicks += 1
             if self._combat_skip_clicks >= _MAX_COMBAT_SKIP_CLICKS:
@@ -1094,6 +1102,7 @@ class MainQuestRunner:
                         f"[MainQuest #{self.run_num}] Stuck clicking Combat SKIP "
                         f"{self._combat_skip_clicks}x -> stopping"
                     )
+                self.aborted = True
                 self.stopped = True
                 return "STOP"
 
@@ -1124,6 +1133,7 @@ class MainQuestRunner:
                     f"[MainQuest #{self.run_num}] Stuck repeating {panel_label} ({action_result}) "
                     f"{_STUCK_REPEAT_LIMIT}x -> stopping"
                 )
+            self.aborted = True
             self.stopped = True
             return "STOP"
 

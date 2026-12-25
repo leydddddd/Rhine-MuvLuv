@@ -126,6 +126,8 @@ class SimulationRunner:
         self.unknown_since: float | None = None
         self.paused: bool = False
         self.stopped: bool = False
+        self.aborted: bool = False
+        self._stall_checked_this_tick: bool = False
 
         self._prev_bgr: np.ndarray | None = None
         self._prev_key_down: dict[int, bool] = {}
@@ -289,6 +291,7 @@ class SimulationRunner:
         return src
 
     def _check_stall(self, now: float, rgb_img: Image.Image | None, reason: str) -> bool:
+        self._stall_checked_this_tick = True
         if self.unknown_since is None:
             self.unknown_since = now
             return False
@@ -305,6 +308,7 @@ class SimulationRunner:
             self.logger.status(
                 f"[Sim #{self.run_num}] Stall timeout ({elapsed:.1f}s, {reason}) -> stopping"
             )
+        self.aborted = True
         self.stopped = True
         return True
 
@@ -501,6 +505,7 @@ class SimulationRunner:
                 out_of_attempts = bool(re.search(r"\b0\s*attempts?\b", attempts_text)) or btn_color != "pink"
             if out_of_attempts:
                 if self._advance_tower_or_stop():
+                    self._pending_tower_switch = True
                     back_src = self._click_node(hwnd, client_size, "back", SIM_BACK_PT)
                     if back_src is None:
                         return "WAIT"
@@ -807,6 +812,7 @@ class SimulationRunner:
                 f"[Sim #{self.run_num} | Nav] Blocked in active run "
                 f"(node={location.node_id!r}, state={location.screen_state.value}) -> stopping cleanly"
             )
+            self.aborted = True
             self.stopped = True
             return "STOP"
         if nav_res.status == NavStatus.STEPPED:
@@ -825,12 +831,14 @@ class SimulationRunner:
                 self.logger.status(
                     f"[Sim #{self.run_num} | Nav] Stuck ({nav_res.action}) -> stopping"
                 )
+            self.aborted = True
             self.stopped = True
             return "STOP"
         return None
 
     def step_once(self) -> str:
         """Execute a single Bridge-first (or lazy capture -> classify) -> act cycle."""
+        self._stall_checked_this_tick = False
         if self.stopped:
             return "STOP"
 
@@ -994,7 +1002,6 @@ class SimulationRunner:
                 )
             return "WAIT"
 
-        self.unknown_since = None
         self._unknown_wait_logged = False
         if obs.state != ScreenState.COMBAT:
             self._combat_wait_logged = False
@@ -1058,6 +1065,8 @@ class SimulationRunner:
                 return "WAIT"
         else:
             action_result = handler()
+        if not self._stall_checked_this_tick:
+            self.unknown_since = None
         if obs.state == ScreenState.COMBAT and action_result == "Combat -> SKIP":
             self._combat_skip_clicks += 1
             if self._combat_skip_clicks >= _MAX_COMBAT_SKIP_CLICKS:
@@ -1075,6 +1084,7 @@ class SimulationRunner:
                         f"[Sim #{self.run_num}] Stuck clicking Combat SKIP "
                         f"{self._combat_skip_clicks}x -> stopping"
                     )
+                self.aborted = True
                 self.stopped = True
                 return "STOP"
         if action_result in ("WAIT", "STOP", "PAUSED") or obs.state == ScreenState.COMBAT:
@@ -1104,6 +1114,7 @@ class SimulationRunner:
                     f"[Sim #{self.run_num}] Stuck repeating {obs.state.value} ({action_result}) "
                     "25x -> stopping"
                 )
+            self.aborted = True
             self.stopped = True
             return "STOP"
         return action_result

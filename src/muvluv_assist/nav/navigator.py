@@ -84,6 +84,12 @@ class ScreenNavigator:
         self._last_attempt_key = None
         self._same_attempt_count = 0
 
+    def _can_attempt(self, attempt_key: tuple[str | None, str | None, str]) -> bool:
+        """Return True if `attempt_key` has not yet reached `max_same_edge_retries`."""
+        if attempt_key == self._last_attempt_key:
+            return self._same_attempt_count < self.max_same_edge_retries
+        return self.max_same_edge_retries > 0
+
     def _record_attempt(self, attempt_key: tuple[str | None, str | None, str]) -> bool:
         """Increment streak for `attempt_key`; return False once retries exceed limit."""
         if attempt_key == self._last_attempt_key:
@@ -236,7 +242,8 @@ class ScreenNavigator:
             if modal_close is not None:
                 close_role, btn_path, target_pt = modal_close
                 top_win = location.window_stack[-1] if location.window_stack else "__modal__"
-                if not self._record_attempt((location.node_id, top_win, close_role)):
+                attempt_key = (location.node_id, top_win, close_role)
+                if not self._can_attempt(attempt_key):
                     self.logger.status(
                         f"Nav stuck closing modal node={location.node_id!r} role={close_role!r}"
                     )
@@ -253,6 +260,7 @@ class ScreenNavigator:
                         edge=None,
                         node_id=location.node_id,
                     )
+                self._record_attempt(attempt_key)
                 self.logger.debug(
                     f"Nav unwinding modal node={location.node_id!r} role={close_role!r} pt={target_pt}"
                 )
@@ -296,7 +304,8 @@ class ScreenNavigator:
                     edge=edge,
                     node_id=location.node_id,
                 )
-            if not self._record_attempt((location.node_id, edge.dst, edge.role)):
+            attempt_key = (location.node_id, edge.dst, edge.role)
+            if not self._can_attempt(attempt_key):
                 self.logger.status(
                     f"Nav stuck at {location.node_id!r} trying {edge.role!r} -> {edge.dst!r}"
                 )
@@ -313,6 +322,7 @@ class ScreenNavigator:
                     edge=edge,
                     node_id=location.node_id,
                 )
+            self._record_attempt(attempt_key)
             self.logger.debug(
                 f"Nav step {edge.src} -> {edge.dst} via {edge.role!r} pt={target_pt}"
             )
@@ -329,7 +339,8 @@ class ScreenNavigator:
                 if role in location.ui_match.buttons:
                     btn_path = location.ui_match.button_paths.get(role, "")
                     target_pt = location.ui_match.buttons[role]
-                    if not self._record_attempt((location.node_id, "__unwind__", role)):
+                    attempt_key = (location.node_id, "__unwind__", role)
+                    if not self._can_attempt(attempt_key):
                         self.logger.status(
                             f"Nav stuck unwinding unmapped node={location.node_id!r} role={role!r}"
                         )
@@ -346,6 +357,7 @@ class ScreenNavigator:
                             edge=None,
                             node_id=location.node_id,
                         )
+                    self._record_attempt(attempt_key)
                     self.logger.debug(
                         f"Nav fallback unwind node={location.node_id!r} role={role!r} pt={target_pt}"
                     )

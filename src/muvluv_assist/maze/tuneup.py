@@ -277,6 +277,14 @@ class TuneUpSpender:
         self.tracker = tracker
         self._last_capture: np.ndarray | None = None
         self._ore_source: str = "OCR"
+        self._last_mult_unreadable: bool = False
+
+    def _log_warning(self, msg: str) -> None:
+        warn = getattr(self.logger, "warning", None)
+        if callable(warn):
+            warn(msg)
+        else:
+            self.logger.status(msg)
 
     def _get_live_state(self) -> dict[str, Any] | None:
         get_state = getattr(self.input_ctrl, "get_state", None)
@@ -341,6 +349,25 @@ class TuneUpSpender:
                 mapped = _STORE_MAG_MAP.get(mag)
                 if mapped is not None:
                     return mapped
+        if self.input_ctrl is not None and hasattr(self.input_ctrl, "get_ui"):
+            try:
+                ui_payload = self.input_ctrl.get_ui()
+            except Exception:
+                ui_payload = None
+            if isinstance(ui_payload, dict) and ui_payload.get("ok"):
+                for btn in ui_payload.get("buttons") or []:
+                    if not isinstance(btn, dict) or btn.get("active") is False:
+                        continue
+                    btn_name = str(btn.get("name") or "").lower()
+                    btn_path = str(btn.get("path") or "").lower()
+                    if "magnification" not in btn_name and "magnification" not in btn_path:
+                        continue
+                    raw_btn_text = str(btn.get("text") or "").strip()
+                    if not raw_btn_text:
+                        continue
+                    norm = _normalize_multiplier(raw_btn_text)
+                    if re.fullmatch(r"x\d+", norm) or norm == "Max":
+                        return norm
         if bgr is None or self.ocr is None:
             return ""
         img = _validate_bgr(bgr)
@@ -478,11 +505,7 @@ class TuneUpSpender:
         frame = capture_fn()
         if frame is None:
             return None
-        if (
-            self._settle_sec > 0.0
-            and is_transition_frame(frame)
-            and self.read_ore(frame) is None
-        ):
+        if self._settle_sec > 0.0 and is_transition_frame(frame):
             self._sleep(self._settle_sec)
             frame = capture_fn()
         if frame is not None:
@@ -611,6 +634,7 @@ class TuneUpSpender:
         max_cycles: int = 6,
     ) -> bool:
         """Cycle the Multiplier pill until `target_label` matches or `max_cycles` is reached."""
+        self._last_mult_unreadable = False
         frame = self._capture(capture_fn)
         if frame is None:
             return False
@@ -623,6 +647,7 @@ class TuneUpSpender:
         prev_norm = initial_norm
         seen_distinct: set[str] = {initial_norm} if initial_norm else set()
         unchanged_streak = 0
+        empty_streak = 0
 
         for cycle in range(max_cycles):
             self.logger.debug(
@@ -651,10 +676,11 @@ class TuneUpSpender:
 
             cur_norm = _normalize_multiplier(current).lower()
             if cur_norm:
+                empty_streak = 0
                 if cur_norm == prev_norm:
                     unchanged_streak += 1
                     if unchanged_streak >= 2:
-                        self.logger.status(
+                        self._log_warning(
                             f"[Tune-up] Multiplier stayed at '{current}' after "
                             f"{cycle + 1} cycle(s); cannot match '{target_label}'"
                         )
@@ -662,15 +688,25 @@ class TuneUpSpender:
                 else:
                     unchanged_streak = 0
                     if initial_norm and cur_norm == initial_norm and len(seen_distinct) >= 2:
-                        self.logger.status(
+                        self._log_warning(
                             f"[Tune-up] Multiplier cycled back to '{current}' "
                             f"without matching '{target_label}'"
                         )
                         return False
                 seen_distinct.add(cur_norm)
+            else:
+                unchanged_streak = 0
+                empty_streak += 1
+                if empty_streak >= 2:
+                    self._last_mult_unreadable = True
+                    self._log_warning(
+                        f"[Tune-up] Multiplier unreadable ('?') after "
+                        f"{cycle + 1} cycle(s); cannot match '{target_label}'"
+                    )
+                    return False
             prev_norm = cur_norm
 
-        self.logger.status(
+        self._log_warning(
             f"[Tune-up] Could not match Multiplier '{target_label}' after "
             f"{max_cycles} cycles (last={current or '?'})"
         )
@@ -824,6 +860,13 @@ class TuneUpSpender:
     ) -> tuple[bool, np.ndarray | None, str]:
         """Resolve multiplier for a rule, skipping already-known unreachable multipliers on the tab."""
         target_mult = self._mode_to_label(effective_mode)
+        global_unreadable_key = ("__unreadable__", "*")
+        if global_unreadable_key in unavailable_mult_tabs:
+            if _normalize_multiplier(self._read_live_multiplier(frame)):
+                unavailable_mult_tabs.discard(global_unreadable_key)
+            else:
+                return (False, frame, target_mult)
+
         mult_key = (canonical_tab, _normalize_multiplier(target_mult).lower())
         if mult_key in unavailable_mult_tabs:
             mult_ok = False
@@ -835,9 +878,16 @@ class TuneUpSpender:
                 return (False, None, target_mult)
             if not mult_ok:
                 unavailable_mult_tabs.add(mult_key)
+                if self._last_mult_unreadable:
+                    unavailable_mult_tabs.add((canonical_tab, "x1"))
+                    unavailable_mult_tabs.add(global_unreadable_key)
+                    return (False, frame, target_mult)
 
         if not mult_ok:
             if effective_mode != "single" and self.cfg.step_down_to_x1:
+                x1_key = (canonical_tab, "x1")
+                if x1_key in unavailable_mult_tabs:
+                    return (False, frame, target_mult)
                 mult_ok, frame = self._ensure_rule_multiplier(
                     "x1", frame, hwnd, client_size, capture_fn
                 )
@@ -845,6 +895,9 @@ class TuneUpSpender:
                     return (False, None, "x1")
                 if mult_ok:
                     return (True, frame, "x1")
+                unavailable_mult_tabs.add(x1_key)
+                if self._last_mult_unreadable:
+                    unavailable_mult_tabs.add(global_unreadable_key)
             return (False, frame, target_mult)
 
         return (True, frame, target_mult)

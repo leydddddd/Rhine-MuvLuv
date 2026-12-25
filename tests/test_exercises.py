@@ -1281,3 +1281,43 @@ def test_exercises_runner_routes_from_sim_stage(
         assert inp_b.canonical_points == []
     finally:
         logger_b.close()
+
+
+def test_exercises_unreachable_state_times_out_via_check_stall(
+    tmp_path: Path, ocr_engine: OcrEngine, monkeypatch: pytest.MonkeyPatch
+):
+    from muvluv_assist.config import RunnerConfig
+    from muvluv_assist.maze.states import ScreenObservation, ScreenState
+
+    blank = Image.new("RGB", CANONICAL_SIZE, (16, 36, 92))
+    now_t = [0.0]
+    monkeypatch.setattr(
+        "muvluv_assist.exercises.runner.classify_screen",
+        lambda *_a, **_kw: ScreenObservation(state=ScreenState.SIM_HUB, header_text="Unmapped"),
+    )
+    logger = AssistLogger(tmp_path / "logs_ex_unreach")
+    try:
+        runner = ExercisesRunner(
+            AppConfig(
+                window=WindowConfig(screenshot_interval_sec=0.0),
+                runner=RunnerConfig(stall_timeout_sec=10.0),
+            ),
+            FakeWindowController([blank] * 4),
+            RecordingInput(),
+            ocr_engine,
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+            monotonic_fn=lambda: now_t[0],
+        )
+        assert runner.step_once() == "WAIT"
+        assert runner.unknown_since == 0.0
+        now_t[0] = 6.0
+        assert runner.step_once() == "WAIT"
+        now_t[0] = 11.0
+        assert runner.step_once() == "STOP"
+        assert runner.stopped is True
+        assert runner.aborted is True
+    finally:
+        logger.close()
+

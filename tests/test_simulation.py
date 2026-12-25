@@ -521,6 +521,7 @@ def test_simulation_hybrid_live_attempts_and_ocr_fallback(tmp_path: Path, ocr_en
 
         # Fallback to OCR + pink CTA when live attempts_left is absent
         monkeypatch.setattr("muvluv_assist.simulation.runner.classify_button_color", lambda _b, _box: "pink")
+        runner._pending_tower_switch = False
         runner._tick_live_state = None
         res2 = runner._handle_sim_stage(ScreenObservation(state=ScreenState.SIM_STAGE, area=1), blank_bgr, 1, (1920, 1013))
         assert res2 == "Sim Stage -> Ready"
@@ -1059,3 +1060,86 @@ def test_simulation_combat_skip_throttling_and_exception_logging(
     assert "[WARNING]" in status_full
     assert "10 consecutive skip attempts" in status_full
     assert "Direct Bridge battle skip failed: bridge skip socket timeout" in debug_full
+
+
+def test_simulation_zero_attempts_sets_pending_tower_switch_and_unreachable_stalls(
+    tmp_path: Path, ocr_engine: OcrEngine, monkeypatch: pytest.MonkeyPatch
+):
+    # 1. 0 attempts left sets _pending_tower_switch=True so UI lag on SIM_STAGE clicks back, not Ready
+    stage_frame = _make_sim_stage_frame(1, "0 attempts left today")
+    hub_frame = _make_sim_hub_frame()
+    win_ctrl = FakeWindowController([stage_frame, stage_frame, hub_frame])
+    clicks_count = {"n": 0}
+
+    def _on_click(_xy):
+        clicks_count["n"] += 1
+        # First Back click lags on SIM_STAGE; second Back click advances to SIM_HUB
+        if clicks_count["n"] >= 2:
+            win_ctrl.advance()
+            win_ctrl.advance()
+
+    inp = _ScriptedSimBridgeInput(
+        on_click=_on_click,
+        state_fn=lambda: {
+            "ok": True,
+            "simulation": {
+                "towers": {
+                    "aggressive": {"current_stage": 1, "attempts_left": 0, "is_open_today": True},
+                    "smart": {"current_stage": 5, "attempts_left": 3, "is_open_today": True},
+                }
+            },
+        },
+    )
+    logger = AssistLogger(tmp_path / "sim_pending_switch")
+    try:
+        runner = SimulationRunner(
+            AppConfig(
+                window=WindowConfig(screenshot_interval_sec=0.0),
+                simulation=SimulationConfig(tower="daily_then_all", stop_on_zero_attempts=True),
+            ),
+            win_ctrl,
+            inp,
+            ocr_engine,
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        assert runner.step_once() == "0 attempts -> smart"
+        assert runner._pending_tower_switch is True
+        # Lagging on SIM_STAGE clicks back instead of evaluating smart on aggressive's stage
+        assert runner.step_once() == "Sim Stage -> Back to Hub"
+        assert runner.step_once() == "Sim Hub -> smart"
+        assert runner._pending_tower_switch is False
+
+        # 2. UNREACHABLE unexpected state accumulates stall timer via _check_stall
+        from muvluv_assist.maze.states import ScreenObservation, ScreenState
+
+        now_t = [0.0]
+        monkeypatch.setattr(
+            "muvluv_assist.simulation.runner.classify_screen",
+            lambda *_a, **_kw: ScreenObservation(state=ScreenState.EXERCISES, header_text="Unmapped"),
+        )
+        r_unreach = SimulationRunner(
+            AppConfig(
+                window=WindowConfig(screenshot_interval_sec=0.0),
+                runner=RunnerConfig(stall_timeout_sec=10.0),
+            ),
+            FakeWindowController([stage_frame] * 4),
+            RecordingInput(),
+            ocr_engine,
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+            monotonic_fn=lambda: now_t[0],
+        )
+        assert r_unreach.step_once() == "WAIT"
+        assert r_unreach.unknown_since == 0.0
+        now_t[0] = 6.0
+        assert r_unreach.step_once() == "WAIT"
+        now_t[0] = 11.0
+        assert r_unreach.step_once() == "STOP"
+        assert r_unreach.stopped is True
+        assert r_unreach.aborted is True
+    finally:
+        logger.close()
+

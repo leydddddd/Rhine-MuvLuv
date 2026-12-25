@@ -2123,3 +2123,166 @@ def test_maze_combat_respects_last_battle_outcome_guard(tmp_path: Path, ocr_engi
         assert inp.clicks == []
     finally:
         logger.close()
+
+
+def test_maze_tuneup_failure_retry_cap_modal_ok_combat_cap_and_unreachable_stall(
+    tmp_path: Path, ocr_engine: OcrEngine, monkeypatch: pytest.MonkeyPatch
+):
+    from muvluv_assist.maze.states import ScreenObservation
+    from muvluv_assist.maze.ui_graph import UiNodeMatch
+
+    # 1. _handle_tune_up returning -1 does NOT latch _tuneup_done_for_run=True and stops after 3 attempts
+    tuneup_frame = _make_tuneup_frame(50)
+
+    class _FailSpender:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def run_spend_session(self, _hwnd, _client_size, _capture_fn) -> int:
+            self.calls += 1
+            return -1
+
+    win_fail = FakeWindowController([tuneup_frame] * 5)
+    inp_fail = RecordingInput()
+    spender_fail = _FailSpender()
+    logger1 = AssistLogger(tmp_path / "tu_fail")
+    try:
+        r_fail = MazeRunner(
+            AppConfig(window=WindowConfig(screenshot_interval_sec=0.0)),
+            win_fail,
+            inp_fail,
+            ocr_engine,
+            logger1,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+            tuneup_spender=spender_fail,  # type: ignore[arg-type]
+        )
+        assert r_fail.step_once() == "WAIT"
+        assert r_fail._tuneup_done_for_run is False
+        assert r_fail.step_once() == "WAIT"
+        assert r_fail._tuneup_done_for_run is False
+        assert r_fail.step_once() == "STOP"
+        assert r_fail.stopped is True
+        assert r_fail.aborted is True
+        assert spender_fail.calls == 3
+        assert TUNEUP_DONE_PT in inp_fail.canonical_points
+    finally:
+        logger1.close()
+
+    # 2. Exit confirmation modal prefers modal_ok over popup_close (Cancel) and skips done short-circuit
+    class _DoneWithModalInput(RecordingInput):
+        def get_ui(self) -> dict[str, Any]:
+            return {"ok": True}
+
+    win_modal = FakeWindowController([tuneup_frame])
+    inp_modal = _DoneWithModalInput()
+    logger2 = AssistLogger(tmp_path / "tu_modal_ok")
+    try:
+        r_modal = MazeRunner(
+            AppConfig(window=WindowConfig(screenshot_interval_sec=0.0)),
+            win_modal,
+            inp_modal,
+            ocr_engine,
+            logger2,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        r_modal._tuneup_done_for_run = True
+        r_modal._tick_ui_match = UiNodeMatch(
+            state=ScreenState.TUNE_UP,
+            node_id="MazeTuneUp",
+            buttons={
+                "done": TUNEUP_DONE_PT,
+                "popup_close": (795, 760),  # Cancel button mapped to popup_close
+                "modal_ok": (1125, 760),    # OK button mapped to modal_ok
+            },
+        )
+        assert r_modal._handle_tune_up(pil_to_bgr(tuneup_frame), 1, CANONICAL_SIZE) == "Tune-up -> confirm exit"
+        assert inp_modal.canonical_points == [(1125, 760)]
+    finally:
+        logger2.close()
+
+    # 3. MazeRunner._handle_combat stops after 20 consecutive SKIP clicks
+    monkeypatch.setattr("muvluv_assist.maze.runner.has_skip_button", lambda _b: True)
+    combat_img = Image.new("RGB", CANONICAL_SIZE, (16, 36, 92))
+    combat_bgr = np.zeros((1013, 1920, 3), dtype=np.uint8)
+    win_c = FakeWindowController([combat_img] * 25)
+    inp_c = RecordingInput()
+    logger3 = AssistLogger(tmp_path / "maze_combat_cap")
+    try:
+        r_c = MazeRunner(
+            AppConfig(
+                window=WindowConfig(screenshot_interval_sec=0.0),
+                combat=CombatConfig(skip_retry_sec=0.0, auto_skip=True),
+            ),
+            win_c,
+            inp_c,
+            ocr_engine,
+            logger3,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        for _ in range(19):
+            assert r_c._handle_combat(combat_bgr, 1, CANONICAL_SIZE, 10.0) == "Combat -> SKIP"
+        assert r_c._handle_combat(combat_bgr, 1, CANONICAL_SIZE, 10.0) == "STOP"
+        assert r_c.stopped is True
+        assert r_c.aborted is True
+    finally:
+        logger3.close()
+
+    # 4. MazeRunner._handle_select_route stops after 6 empty fallback retries
+    empty_route = _make_route_frame([], [80, 90])
+    win_r = FakeWindowController([empty_route] * 20)
+    inp_r = RecordingInput()
+    logger4 = AssistLogger(tmp_path / "maze_route_cap")
+    try:
+        r_r = MazeRunner(
+            AppConfig(window=WindowConfig(screenshot_interval_sec=0.0)),
+            win_r,
+            inp_r,
+            ocr_engine,
+            logger4,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        results = [r_r.step_once() for _ in range(20)]
+        assert "STOP" in results
+        assert r_r.stopped is True
+        assert r_r.aborted is True
+        assert results.count("Route -> fallback Select Route") == 5
+    finally:
+        logger4.close()
+
+    # 5. UNREACHABLE unexpected state accumulates stall timer via _check_stall instead of wiping unknown_since
+    now_u = [0.0]
+    monkeypatch.setattr(
+        "muvluv_assist.maze.runner.classify_screen",
+        lambda *_a, **_kw: ScreenObservation(state=ScreenState.SIM_HUB, header_text="Unmapped"),
+    )
+    logger5 = AssistLogger(tmp_path / "maze_unreach")
+    try:
+        r_u = MazeRunner(
+            AppConfig(
+                window=WindowConfig(screenshot_interval_sec=0.0),
+                runner=RunnerConfig(stall_timeout_sec=10.0),
+            ),
+            FakeWindowController([combat_img] * 5),
+            RecordingInput(),
+            ocr_engine,
+            logger5,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+            monotonic_fn=lambda: now_u[0],
+        )
+        assert r_u.step_once() == "WAIT"
+        assert r_u.unknown_since == 0.0
+        now_u[0] = 5.0
+        assert r_u.step_once() == "WAIT"
+        assert r_u.unknown_since == 0.0
+        now_u[0] = 11.0
+        assert r_u.step_once() == "STOP"
+        assert r_u.stopped is True
+        assert r_u.aborted is True
+    finally:
+        logger5.close()
+

@@ -112,7 +112,7 @@ def test_daily_routine_executes_all_enabled_phases_in_order(
     try:
         runner = DailyRoutineRunner(
             cfg,
-            FakeWindowController([]),
+            FakeWindowController([_make_outside_frame("Home")]),
             RecordingInput(),
             ocr_engine,
             logger,
@@ -189,7 +189,7 @@ def test_daily_routine_halts_immediately_on_f9_stop_hotkey_and_request_stop(
     try:
         runner = DailyRoutineRunner(
             cfg,
-            FakeWindowController([]),
+            FakeWindowController([_make_outside_frame("Home")]),
             RecordingInput(),
             ocr_engine,
             logger,
@@ -300,7 +300,7 @@ def test_daily_routine_skips_unchecked_phases_and_adjusts_extracurricular_copy(
     try:
         runner = DailyRoutineRunner(
             cfg,
-            FakeWindowController([]),
+            FakeWindowController([_make_outside_frame("Home")]),
             RecordingInput(),
             ocr_engine,
             logger,
@@ -336,7 +336,7 @@ def test_daily_routine_skips_unchecked_phases_and_adjusts_extracurricular_copy(
     try:
         runner2 = DailyRoutineRunner(
             cfg2,
-            FakeWindowController([]),
+            FakeWindowController([_make_outside_frame("Home")]),
             RecordingInput(),
             ocr_engine,
             logger2,
@@ -829,7 +829,7 @@ def test_daily_routine_aborts_on_blocked_active_run_and_preserves_headless_mocks
     finally:
         logger.close()
 
-    # Preserve headless FakeWindowController([]) mocks across all enabled phases
+    # Preserve valid Home mock across enabled phases, while capture+UI-unavailable aborts safely
     class HeadlessExtra:
         def __init__(self, *args, **kwargs):
             self.stopped = False
@@ -852,7 +852,7 @@ def test_daily_routine_aborts_on_blocked_active_run_and_preserves_headless_mocks
     try:
         runner2 = DailyRoutineRunner(
             cfg,
-            FakeWindowController([]),
+            FakeWindowController([_make_outside_frame("Home")]),
             RecordingInput(),
             ocr_engine,
             logger2,
@@ -863,6 +863,21 @@ def test_daily_routine_aborts_on_blocked_active_run_and_preserves_headless_mocks
         assert runner2.stopped is False
         assert summary2["cancelled"] is False
         assert summary2["phases"] == ["extracurricular", "exercises"]
+
+        # Capture + UI both unavailable must NOT advance blindly; aborts after bounded wait polls
+        runner3 = DailyRoutineRunner(
+            cfg,
+            FakeWindowController([]),
+            RecordingInput(),
+            ocr_engine,
+            logger2,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        summary3 = runner3.run()
+        assert runner3.stopped is True
+        assert summary3["cancelled"] is True
+        assert summary3["phases"] == ["extracurricular"]
     finally:
         logger2.close()
 
@@ -917,7 +932,7 @@ def test_daily_routine_optional_main_quest_phase_and_cancellation(
     try:
         r_off = DailyRoutineRunner(
             cfg_off,
-            FakeWindowController([]),
+            FakeWindowController([_make_outside_frame("Home")]),
             RecordingInput(),
             ocr_engine,
             logger_off,
@@ -947,7 +962,7 @@ def test_daily_routine_optional_main_quest_phase_and_cancellation(
     try:
         r_on = DailyRoutineRunner(
             cfg_on,
-            FakeWindowController([]),
+            FakeWindowController([_make_outside_frame("Home")]),
             RecordingInput(),
             ocr_engine,
             logger_on,
@@ -986,7 +1001,7 @@ def test_daily_routine_optional_main_quest_phase_and_cancellation(
     try:
         r_cancel = DailyRoutineRunner(
             cfg_on,
-            FakeWindowController([]),
+            FakeWindowController([_make_outside_frame("Home")]),
             RecordingInput(),
             ocr_engine,
             logger_cancel,
@@ -1000,4 +1015,146 @@ def test_daily_routine_optional_main_quest_phase_and_cancellation(
         assert s_cancel["phases"] == ["exercises"]
     finally:
         logger_cancel.close()
+
+
+def test_daily_routine_missing_window_wait_budget_and_subrunner_abort(
+    tmp_path: Path, ocr_engine: OcrEngine, monkeypatch
+):
+    # 1. Missing window (find_window() -> None) aborts safely after max_wait_polls without returning True
+    class _MissingWindowCtrl:
+        def __init__(self, recover_after: int | None = None) -> None:
+            self.calls = 0
+            self.recover_after = recover_after
+            self.delegate = FakeWindowController([_make_outside_frame("Home")])
+
+        def find_window(self):
+            self.calls += 1
+            if self.recover_after is not None and self.calls > self.recover_after:
+                return self.delegate.find_window()
+            return None
+
+        def capture_rgb(self, hwnd: int):
+            return self.delegate.capture_rgb(hwnd)
+
+    logger = AssistLogger(tmp_path / "logs_missing_win")
+    try:
+        cfg = AppConfig(window=WindowConfig(screenshot_interval_sec=0.0))
+        miss_ctrl = _MissingWindowCtrl(recover_after=None)
+        r_miss = DailyRoutineRunner(
+            cfg,
+            miss_ctrl,  # type: ignore[arg-type]
+            RecordingInput(),
+            ocr_engine,
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        assert r_miss._navigate_between_phases(frozenset({"Home"}), max_wait_polls=5) is False
+        assert r_miss.stopped is True
+        assert miss_ctrl.calls == 5
+
+        # Recovers if window returns before max_wait_polls
+        rec_ctrl = _MissingWindowCtrl(recover_after=3)
+        r_rec = DailyRoutineRunner(
+            cfg,
+            rec_ctrl,  # type: ignore[arg-type]
+            RecordingInput(),
+            ocr_engine,
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        assert r_rec._navigate_between_phases(frozenset({"Home"}), max_wait_polls=5) is True
+        assert r_rec.stopped is False
+
+        # 2. NavStatus.WAIT (in_transition) does NOT burn max_steps=2 action budget
+        trans_polls = {"n": 0}
+        home_ui = {
+            "ok": True,
+            "nav": {"in_transition": False, "active_node": "Home", "ui_stack": [], "window_stack": []},
+            "buttons": [
+                {
+                    "name": "QuestButton",
+                    "path": "FooterUi/FooterFrame/QuestButtonContainer/QuestButton",
+                    "text": "Quest",
+                    "x": 1147,
+                    "y": 946,
+                    "interactable": True,
+                }
+            ],
+        }
+        quest_ui = {
+            "ok": True,
+            "nav": {"in_transition": False, "active_node": "GameUi/QuestTop", "ui_stack": [], "window_stack": []},
+            "buttons": [],
+        }
+
+        class _SlowTransitionInput(RecordingInput):
+            def __init__(self) -> None:
+                self.arrived = False
+                super().__init__(on_click=lambda _xy: self._on_click())
+
+            def _on_click(self) -> None:
+                self.arrived = True
+
+            def get_ui(self) -> dict[str, Any]:
+                trans_polls["n"] += 1
+                if trans_polls["n"] <= 15:
+                    return {
+                        "ok": True,
+                        "nav": {"in_transition": True, "active_node": "", "ui_stack": [], "window_stack": []},
+                        "buttons": [],
+                    }
+                return quest_ui if self.arrived else home_ui
+
+        r_wait = DailyRoutineRunner(
+            cfg,
+            FakeWindowController([_make_outside_frame("Home")]),
+            _SlowTransitionInput(),
+            ocr_engine,
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        assert r_wait._navigate_between_phases(frozenset({"QuestTop"}), max_steps=2, max_wait_polls=30) is True
+
+        # 3. Sub-runner abort (aborted=True) does NOT mark phase completed and halts later phases
+        class AbortingSim:
+            def __init__(self, *args, **kwargs):
+                self.stopped = True
+                self.aborted = True
+
+            def run(self, *, max_steps=None):
+                return 0
+
+        class NeverEx:
+            def __init__(self, *args, **kwargs):
+                raise AssertionError("Exercises must not run after Simulation aborted")
+
+        monkeypatch.setattr("muvluv_assist.daily.runner.SimulationRunner", AbortingSim)
+        monkeypatch.setattr("muvluv_assist.daily.runner.ExercisesRunner", NeverEx)
+        cfg_abort = AppConfig(
+            daily=DailyRoutineConfig(
+                run_extracurricular=False,
+                run_idle_mining=False,
+                run_simulation=True,
+                run_exercises=True,
+                run_maze_dive=False,
+            )
+        )
+        r_abort = DailyRoutineRunner(
+            cfg_abort,
+            FakeWindowController([_make_outside_frame("Home")]),
+            RecordingInput(),
+            ocr_engine,
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        s_abort = r_abort.run()
+        assert s_abort["cancelled"] is True
+        assert s_abort["phases"] == []
+    finally:
+        logger.close()
+
 

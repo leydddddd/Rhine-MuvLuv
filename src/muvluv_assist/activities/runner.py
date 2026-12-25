@@ -86,8 +86,10 @@ class ExtracurricularRunner:
         self.done_idle: bool = not ec.idle_mining_collect
         self.paused: bool = False
         self.stopped: bool = False
+        self.aborted: bool = False
         self.last_state: ScreenState | None = None
         self.unknown_since: float | None = None
+        self._stall_checked_this_tick: bool = False
 
         self._collected_count: int = 0
         self._dispatched_count: int = 0
@@ -107,6 +109,7 @@ class ExtracurricularRunner:
         self._last_action_key: tuple[ScreenState, str] | None = None
         self._same_action_count: int = 0
         self._bulk_wait_polls: int = 0
+        self._do_all_retries: int = 0
 
     @property
     def phase(self) -> str:
@@ -254,6 +257,7 @@ class ExtracurricularRunner:
         return src
 
     def _check_stall(self, now: float, rgb_img: Image.Image | None, reason: str) -> bool:
+        self._stall_checked_this_tick = True
         if self.unknown_since is None:
             self.unknown_since = now
             return False
@@ -270,6 +274,7 @@ class ExtracurricularRunner:
             self.logger.status(
                 f"[Activities] Stall timeout ({elapsed:.1f}s, {reason}) -> stopping"
             )
+        self.aborted = True
         self.stopped = True
         return True
 
@@ -354,6 +359,7 @@ class ExtracurricularRunner:
                 f"[Activities | Nav] Blocked in active run "
                 f"(node={location.node_id!r}, state={location.screen_state.value}) -> stopping cleanly"
             )
+            self.aborted = True
             self.stopped = True
             return "STOP"
         if nav_res.status == NavStatus.STEPPED:
@@ -370,6 +376,7 @@ class ExtracurricularRunner:
                 )
             else:
                 self.logger.status(f"[Activities | Nav] Stuck ({nav_res.action}) -> stopping")
+            self.aborted = True
             self.stopped = True
             return "STOP"
         return None
@@ -440,6 +447,7 @@ class ExtracurricularRunner:
             or self._ui_btn("volunteer_bulk_cancel") is not None
         ):
             self._bulk_wait_polls = 0
+            self._do_all_retries = 0
             if (
                 self.cfg.extracurricular.do_all
                 and not self.done_extracurricular
@@ -514,8 +522,18 @@ class ExtracurricularRunner:
                                 f"(unset_count={unset_count}, poll={self._bulk_wait_polls}/5)"
                             )
                             return "WAIT"
-                        self._do_all_clicked = False
-                        self._bulk_wait_polls = 0
+                        self._do_all_retries += 1
+                        if self._do_all_retries >= 3:
+                            self.logger.status(
+                                "[Extracurricular] Do All did not open VolunteerBulkActivityWindow "
+                                f"after {self._do_all_retries} attempts -> finishing extracurricular cleanly"
+                            )
+                            self._dispatch_done = True
+                            self._do_all_clicked = False
+                            self._bulk_wait_polls = 0
+                        else:
+                            self._do_all_clicked = False
+                            self._bulk_wait_polls = 0
                     else:
                         # UI graph active without VolunteerBulkActivityWindow -> Do All had no unset slots.
                         self._dispatch_done = True
@@ -588,6 +606,7 @@ class ExtracurricularRunner:
 
     def step_once(self) -> str:
         """Execute a single capture -> classify -> act cycle."""
+        self._stall_checked_this_tick = False
         if self.stopped:
             return "STOP"
         if not self.done_idle and not hasattr(self.input_ctrl, "get_ui"):
@@ -741,7 +760,6 @@ class ExtracurricularRunner:
                 )
             return "WAIT"
 
-        self.unknown_since = None
         self._unknown_wait_logged = False
         self._update_panel(obs.state.value)
 
@@ -800,6 +818,8 @@ class ExtracurricularRunner:
                 return "WAIT"
         else:
             action_result = handler()
+        if not self._stall_checked_this_tick:
+            self.unknown_since = None
         if action_result in ("WAIT", "STOP", "PAUSED"):
             self._last_action_key = None
             self._same_action_count = 0
@@ -827,6 +847,7 @@ class ExtracurricularRunner:
                     f"[Activities] Stuck repeating {obs.state.value} ({action_result}) "
                     f"{_STUCK_REPEAT_LIMIT}x -> stopping"
                 )
+            self.aborted = True
             self.stopped = True
             return "STOP"
         return action_result
