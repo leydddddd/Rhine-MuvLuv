@@ -125,6 +125,30 @@ def test_logger_handles_rich_markup_like_strings(tmp_path):
     assert "text=[/dim] [/]" in debug_txt
 
 
+def test_status_logger_uses_rotating_handler_and_warning_error_methods(tmp_path):
+    from logging.handlers import RotatingFileHandler
+
+    seen_callbacks: list[str] = []
+    logger = AssistLogger(log_dir=tmp_path, on_status=seen_callbacks.append)
+    try:
+        assert isinstance(logger._status_handler, RotatingFileHandler)
+        assert logger._status_handler.maxBytes == 5 * 1024 * 1024
+        assert logger._status_handler.backupCount == 3
+
+        logger.warning("warn [msg]")
+        logger.error("err [msg]")
+    finally:
+        logger.close()
+
+    status_txt = (tmp_path / "status.log").read_text(encoding="utf-8")
+    debug_txt = (tmp_path / "debug.log").read_text(encoding="utf-8")
+    assert "[WARNING] warn [msg]" in status_txt
+    assert "[ERROR] err [msg]" in status_txt
+    assert "[WARNING] warn [msg]" in debug_txt
+    assert "[ERROR] err [msg]" in debug_txt
+    assert seen_callbacks == ["warn [msg]", "err [msg]"]
+
+
 def test_pyproject_packaging_and_gitignore_entries():
     root = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))

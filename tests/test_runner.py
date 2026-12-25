@@ -2083,3 +2083,43 @@ def test_handle_tune_up_stale_reentry_guard_returns_wait_on_maze_lobby(
         assert called["count"] == 0
     finally:
         logger.close()
+
+
+def test_maze_combat_respects_last_battle_outcome_guard(tmp_path: Path, ocr_engine: OcrEngine):
+    from muvluv_assist.maze.ui_graph import UiNodeMatch
+
+    combat_bgr = np.zeros((1013, 1920, 3), dtype=np.uint8)
+    combat_img = Image.fromarray(combat_bgr)
+
+    class _OutcomeInput(RecordingInput):
+        def __init__(self) -> None:
+            super().__init__()
+            self.skip_calls = 0
+
+        def trigger_battle_skip(self):
+            self.skip_calls += 1
+            return {"ok": True, "skipped": True}
+
+    inp = _OutcomeInput()
+    logger = AssistLogger(tmp_path / "maze_outcome_guard")
+    try:
+        runner = MazeRunner(
+            AppConfig(window=WindowConfig(bypass_skip_lock=True)),
+            FakeWindowController([combat_img]),
+            inp,
+            ocr_engine,
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        runner._tick_live_state = {"ok": True, "in_battle": False, "last_battle_outcome": "Victory"}
+        runner._tick_ui_match = UiNodeMatch(
+            state=ScreenState.COMBAT,
+            node_id="Battle",
+            buttons={"skip": (1807, 94)},
+        )
+        assert runner._handle_combat(combat_bgr, 1, CANONICAL_SIZE, 10.0) == "WAIT"
+        assert inp.skip_calls == 0
+        assert inp.clicks == []
+    finally:
+        logger.close()

@@ -259,13 +259,19 @@ def test_ensure_native_bridge_attached_missing_dlls_and_error(tmp_path: Path, mo
 
     res_missing = ensure_native_bridge_attached()
     assert res_missing.ok is False
+    assert res_missing.message.startswith("Missing RhinesseLoader artifact(s):")
     assert NATIVE_PLUGIN_DLL_NAME in res_missing.message
+    assert "MuvLuvBridge.dll" in res_missing.message
+    assert "RHINESSE_LOADER_DIR" in res_missing.message
+    assert "window.native_loader_dir" in res_missing.message
+    assert "../RhinesseLoader/build/bin" in res_missing.message
 
     plug = _touch(tmp_path / NATIVE_PLUGIN_DLL_NAME)
     monkeypatch.setattr(native_bridge, "find_rhinesse_artifacts", lambda _dir="": (inj, plug))
 
     res_missing_core = ensure_native_bridge_attached()
     assert res_missing_core.ok is False
+    assert res_missing_core.message.startswith("Missing RhinesseLoader artifact(s):")
     assert CORE_DLL_NAME in res_missing_core.message
 
     _touch(tmp_path / CORE_DLL_NAME)
@@ -382,6 +388,9 @@ def test_ui_native_bridge_buttons_and_cli_auto_attach(tmp_path: Path, monkeypatc
         win.bridge_attach_native_btn.click()
         win.bridge_detach_native_btn.click()
         assert info_msgs == ["Attached OK", "Detached OK"]
+        bridge_log = (tmp_path / "logs" / "status.log").read_text(encoding="utf-8")
+        assert "[NativeBridge] Attached OK" in bridge_log
+        assert "[NativeBridge] Detached OK" in bridge_log
     finally:
         win.close()
         app.processEvents()

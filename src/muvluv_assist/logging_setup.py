@@ -46,8 +46,11 @@ class AssistLogger:
         self._status_logger = logging.getLogger(f"muvluv_assist.status.{id(self)}")
         self._status_logger.setLevel(logging.INFO)
         self._status_logger.propagate = False
-        self._status_handler = logging.FileHandler(
-            self.log_dir / "status.log", encoding="utf-8"
+        self._status_handler = RotatingFileHandler(
+            self.log_dir / "status.log",
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
         )
         self._status_handler.setLevel(logging.INFO)
         self._status_handler.setFormatter(formatter)
@@ -71,6 +74,22 @@ class AssistLogger:
         self._status_logger.info(msg)
         self._debug_logger.info(msg)
         self.console.print(f"[bold cyan][INFO][/bold cyan] {escape(msg)}")
+        if self._on_status is not None:
+            self._on_status(msg)
+
+    def warning(self, msg: str) -> None:
+        """Record a warning to status.log, debug.log, and the terminal."""
+        self._status_logger.warning(msg)
+        self._debug_logger.warning(msg)
+        self.console.print(f"[bold yellow][WARN][/bold yellow] {escape(msg)}")
+        if self._on_status is not None:
+            self._on_status(msg)
+
+    def error(self, msg: str) -> None:
+        """Record an error to status.log, debug.log, and the terminal."""
+        self._status_logger.error(msg)
+        self._debug_logger.error(msg)
+        self.console.print(f"[bold red][ERROR][/bold red] {escape(msg)}")
         if self._on_status is not None:
             self._on_status(msg)
 

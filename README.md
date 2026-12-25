@@ -38,7 +38,7 @@
 ### Option 1: Portable Release (Recommended)
 1. Download the latest `MuvLuvAssist-vX.X.X-win64.zip` from the **Releases** page and extract it anywhere.
 2. Run **`MuvLuvAssist.exe`**.
-3. *(Optional, for true background play)* Open **Settings → Direct Bridge Options**, click **Install / Update Bridge Plugin...**, and select your game folder. If the required plugin loader (BepInEx 6) isn't installed yet, the app can set it up for you automatically.
+3. *(Optional, for true background play)* Open **Settings → Direct Bridge Options** and click **Attach Native Bridge** (or **Detach Native Bridge** when done). Direct Bridge attaches on demand with zero BepInEx and zero files written to the game directory; the portable release zip already bundles the required `RhinesseLoader` native DLLs (`RhinesseInjector.dll`, `RhinesseCore.dll`, `MuvLuvNative.dll`, replacing legacy `MuvLuvBridge.dll`). Use **Clean Legacy BepInEx...** only if you need to remove an older BepInEx install.
 4. Launch **Muv-Luv Girls Garden X** and start your preferred mode!
 
 ### Option 2: Run from Source
@@ -56,7 +56,7 @@ pip install --no-deps -e .
 muvluv-assist-ui
 ```
 
-*(CLI mode is also available via `muvluv-assist --dry-run` or `muvluv-assist --max-runs 0`. To package a portable release zip yourself, run `.\scripts\package_release.ps1 -GameDir "C:\Path\To\MuvLuvGGX"`.)*
+*(CLI mode is also available via `muvluv-assist --dry-run` or `muvluv-assist --max-runs 0`. Portable release zips bundle `RhinesseInjector.dll`, `RhinesseCore.dll`, and `MuvLuvNative.dll` — replacing legacy `MuvLuvBridge.dll` — whereas running Direct Bridge from source requires those 3 `RhinesseLoader` DLLs in `../RhinesseLoader/build/bin` or configured via `RHINESSE_LOADER_DIR` / `window.native_loader_dir`. To package a portable release zip yourself, run `.\scripts\package_release.ps1 -LoaderBinDir "C:\Path\To\RhinesseLoader\build\bin"`.)*
 
 ### Default Hotkeys
 - **`F8`** — Pause / Resume
@@ -83,7 +83,7 @@ Built with the help of great open-source projects:
 
 - [PySide6](https://doc.qt.io/qtforpython-6/) — Desktop interface
 - [RapidOCR](https://github.com/RapidAI/RapidOCR) & [OpenCV](https://opencv.org/) — Screen and text recognition
-- [BepInEx](https://github.com/BepInEx/BepInEx) — Plugin framework for optional Direct Bridge mode
+- [BepInEx](https://github.com/BepInEx/BepInEx) — Legacy plugin framework (optional cleanup compatibility for older installs; Direct Bridge now uses zero-BepInEx `RhinesseLoader`)
 - [PyYAML](https://pyyaml.org/), [Rich](https://github.com/Textualize/rich), [msgpack](https://github.com/msgpack/msgpack-python), and [lz4](https://github.com/python-lz4/python-lz4)
 
 ---

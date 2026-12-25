@@ -228,7 +228,13 @@ def ensure_native_bridge_attached(
             port=port,
             pid=0,
             already_attached=False,
-            message=f"Missing RhinesseLoader artifact(s): {', '.join(missing)}.",
+            message=(
+                f"Missing RhinesseLoader artifact(s): {', '.join(missing)}. "
+                "Direct Bridge replaced legacy BepInEx (MuvLuvBridge.dll) with the "
+                "bundled RhinesseLoader native DLLs; download the latest release zip, "
+                "set RHINESSE_LOADER_DIR / window.native_loader_dir, or place them in "
+                "../RhinesseLoader/build/bin."
+            ),
         )
 
     try:

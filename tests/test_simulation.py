@@ -1004,3 +1004,58 @@ def test_simulation_runner_routes_from_maze_lobby_and_refuses_mid_maze(
         assert inp_blocked.canonical_points == []
     finally:
         logger_b.close()
+
+
+def test_simulation_combat_skip_throttling_and_exception_logging(
+    tmp_path: Path, ocr_engine: OcrEngine, monkeypatch
+):
+    import numpy as np
+
+    monkeypatch.setattr("muvluv_assist.simulation.runner.has_skip_button", lambda _b: True)
+    combat_bgr = np.zeros((1013, 1920, 3), dtype=np.uint8)
+    combat_frame = Image.new("RGB", CANONICAL_SIZE, (16, 36, 92))
+
+    def _boom():
+        raise RuntimeError("bridge skip socket timeout")
+
+    win_ctrl = FakeWindowController([combat_frame] * 15)
+    inp = _ScriptedSimBridgeInput(skip_fn=_boom)
+    cfg = AppConfig(
+        window=WindowConfig(screenshot_interval_sec=0.0, bypass_skip_lock=True),
+        combat=CombatConfig(skip_retry_sec=0.0),
+        simulation=SimulationConfig(auto_skip=True),
+    )
+    logger = AssistLogger(tmp_path / "sim_skip_throttle")
+    try:
+        runner = SimulationRunner(
+            cfg,
+            win_ctrl,
+            inp,
+            ocr_engine,
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        for idx in range(11):
+            assert runner._handle_combat(combat_bgr, 1, CANONICAL_SIZE, float(idx + 1)) == "Combat -> SKIP"
+
+        # Victory resets throttle counter so next battle logs 1st skip at status again
+        assert runner._handle_victory(1, CANONICAL_SIZE) == "Victory -> Next"
+        assert runner._combat_skip_log_count == 0
+        assert runner._handle_combat(combat_bgr, 1, CANONICAL_SIZE, 20.0) == "Combat -> SKIP"
+    finally:
+        logger.close()
+
+    status_lines = [
+        line
+        for line in (tmp_path / "sim_skip_throttle" / "status.log").read_text(encoding="utf-8").splitlines()
+        if "Combat -> clicking SKIP" in line
+    ]
+    status_full = (tmp_path / "sim_skip_throttle" / "status.log").read_text(encoding="utf-8")
+    debug_full = (tmp_path / "sim_skip_throttle" / "debug.log").read_text(encoding="utf-8")
+
+    # 1st attempt of battle 1 + 1st attempt after victory = 2 INFO lines in status.log
+    assert len(status_lines) == 2
+    assert "[WARNING]" in status_full
+    assert "10 consecutive skip attempts" in status_full
+    assert "Direct Bridge battle skip failed: bridge skip socket timeout" in debug_full

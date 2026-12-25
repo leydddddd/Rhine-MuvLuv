@@ -596,7 +596,7 @@ class MazeWorker(QThread):
                         if attach_res.ok:
                             logger.status(f"[NativeBridge] {attach_res.message}")
                         else:
-                            logger.status(f"[NativeBridge] Attach warning: {attach_res.message}")
+                            logger.warning(f"[NativeBridge] Attach warning: {attach_res.message}")
                     bridge_ctrl = DirectBridgeInputController(
                         cooldown_sec=self.cfg.window.click_cooldown_sec,
                         mouse_down_ms=self.cfg.window.mouse_down_ms,
@@ -610,8 +610,8 @@ class MazeWorker(QThread):
                             self.cfg.window.bypass_skip_lock,
                             self.cfg.window.battle_time_scale,
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(f"[NativeBridge] apply_battle_config failed: {exc}")
                 elif exec_mode == "semi_background_2":
                     input_ctrl = StealthFollowInputController(
                         cooldown_sec=self.cfg.window.click_cooldown_sec,
@@ -747,14 +747,14 @@ class MazeWorker(QThread):
                 runner.run_loop(max_steps=max_steps)
             self.run_finished.emit(0)
         except Exception as exc:  # noqa: BLE001 - surface runtime failure to UI log
-            logger.status(f"Worker stopped with error: {exc}")
+            logger.error(f"Worker stopped with error: {exc}")
             self.run_failed.emit(str(exc))
         finally:
             if bridge_ctrl is not None:
                 try:
                     bridge_ctrl.apply_battle_config(self.cfg.window.bypass_skip_lock, 1.0)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(f"[NativeBridge] apply_battle_config failed: {exc}")
             logger.close()
 
 
@@ -3150,6 +3150,19 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Direct Bridge", str(exc))
 
+    def _log_bridge_event(self, level: str, msg: str) -> None:
+        bridge_logger = AssistLogger(self.log_dir)
+        try:
+            upper = level.upper()
+            if upper in ("WARN", "WARNING"):
+                bridge_logger.warning(msg)
+            elif upper == "ERROR":
+                bridge_logger.error(msg)
+            else:
+                bridge_logger.status(msg)
+        finally:
+            bridge_logger.close()
+
     def _attach_native_bridge_clicked(self) -> None:
         result = ensure_native_bridge_attached(
             bridge_url=self.cfg.window.bridge_url,
@@ -3157,20 +3170,26 @@ class MainWindow(QMainWindow):
             delivery_mode=self.cfg.window.native_delivery_mode,
             loader_dir=self.cfg.window.native_loader_dir,
         )
+        msg = f"[NativeBridge] {result.message}"
         if result.ok:
-            self.append_log(f"[INFO] [NativeBridge] {result.message}")
+            self.append_log(f"[INFO] {msg}")
+            self._log_bridge_event("INFO", msg)
             QMessageBox.information(self, "Native Bridge Attached", result.message)
         else:
-            self.append_log(f"[WARN] [NativeBridge] {result.message}")
+            self.append_log(f"[WARN] {msg}")
+            self._log_bridge_event("WARN", msg)
             QMessageBox.warning(self, "Native Bridge Attach Failed", result.message)
 
     def _detach_native_bridge_clicked(self) -> None:
         result = detach_native_bridge(bridge_url=self.cfg.window.bridge_url)
+        msg = f"[NativeBridge] {result.message}"
         if result.ok:
-            self.append_log(f"[INFO] [NativeBridge] {result.message}")
+            self.append_log(f"[INFO] {msg}")
+            self._log_bridge_event("INFO", msg)
             QMessageBox.information(self, "Native Bridge Detached", result.message)
         else:
-            self.append_log(f"[WARN] [NativeBridge] {result.message}")
+            self.append_log(f"[WARN] {msg}")
+            self._log_bridge_event("WARN", msg)
             QMessageBox.warning(self, "Native Bridge Detach Failed", result.message)
 
     def _uninstall_bridge_plugin_clicked(self) -> None:

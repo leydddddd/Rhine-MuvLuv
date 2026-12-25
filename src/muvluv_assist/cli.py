@@ -205,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
                     if attach_res.ok:
                         logger.status(f"[NativeBridge] {attach_res.message}")
                     else:
-                        logger.status(f"[NativeBridge] Attach warning: {attach_res.message}")
+                        logger.warning(f"[NativeBridge] Attach warning: {attach_res.message}")
                 bridge_ctrl = DirectBridgeInputController(
                     cooldown_sec=cfg.window.click_cooldown_sec,
                     mouse_down_ms=cfg.window.mouse_down_ms,
@@ -219,8 +219,8 @@ def main(argv: list[str] | None = None) -> int:
                         cfg.window.bypass_skip_lock,
                         cfg.window.battle_time_scale,
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(f"[NativeBridge] apply_battle_config failed: {exc}")
             else:
                 input_ctrl = FgFlashInputController(
                     cooldown_sec=cfg.window.click_cooldown_sec,
@@ -244,8 +244,8 @@ def main(argv: list[str] | None = None) -> int:
         if bridge_ctrl is not None:
             try:
                 bridge_ctrl.apply_battle_config(cfg.window.bypass_skip_lock, 1.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"[NativeBridge] apply_battle_config failed: {exc}")
         logger.close()
 
 

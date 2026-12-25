@@ -14,6 +14,7 @@ from muvluv_assist.config import AppConfig
 from muvluv_assist.logging_setup import AssistLogger
 from muvluv_assist.maze.runner import (
     _NEXT_CTA_PT,
+    log_combat_skip_attempt,
     make_win32_hotkey_checker,
     resolve_hotkey_vk,
 )
@@ -141,6 +142,7 @@ class SimulationRunner:
         self._empty_team_auto_pending: bool = False
         self._combat_wait_logged: bool = False
         self._combat_skip_clicks: int = 0
+        self._combat_skip_log_count: int = 0
         self._unknown_wait_logged: bool = False
         self._last_action_key: tuple[ScreenState, str] | None = None
         self._same_action_count: int = 0
@@ -672,6 +674,7 @@ class SimulationRunner:
         if isinstance(self._tick_live_state, dict):
             raw_outcome = self._tick_live_state.get("last_battle_outcome")
             if str(raw_outcome or "").strip():
+                self._combat_skip_log_count = 0
                 if not self._combat_wait_logged:
                     self._combat_wait_logged = True
                     self.logger.debug(
@@ -692,12 +695,19 @@ class SimulationRunner:
                 if isinstance(res, dict) and res.get("skipped"):
                     self._last_skip_click_at = now
                     self._combat_wait_logged = False
-                    self.logger.status(
-                        f"[Sim #{self.run_num} | Stage {self._stage_str()}] [MemoryDB] Combat -> skipped via Direct Bridge"
+                    self._combat_skip_log_count += 1
+                    prefix = f"Sim #{self.run_num} | Stage {self._stage_str()}"
+                    log_combat_skip_attempt(
+                        self.logger,
+                        self._combat_skip_log_count,
+                        prefix,
+                        f"[{prefix}] [MemoryDB] Combat -> skipped via Direct Bridge",
                     )
                     return "Combat -> SKIP"
-            except Exception:
-                pass
+            except Exception as exc:
+                self.logger.debug(
+                    f"[Sim #{self.run_num} | Stage {self._stage_str()}] Direct Bridge battle skip failed: {exc}"
+                )
 
         if self._last_skip_click_at is not None and (now - self._last_skip_click_at) < self.cfg.combat.skip_retry_sec:
             return "WAIT"
@@ -713,8 +723,13 @@ class SimulationRunner:
                 return "WAIT"
             self._last_skip_click_at = now
             self._combat_wait_logged = False
-            self.logger.status(
-                f"[Sim #{self.run_num} | Stage {self._stage_str()}] [{btn_src}] Combat -> clicking SKIP"
+            self._combat_skip_log_count += 1
+            prefix = f"Sim #{self.run_num} | Stage {self._stage_str()}"
+            log_combat_skip_attempt(
+                self.logger,
+                self._combat_skip_log_count,
+                prefix,
+                f"[{prefix}] [{btn_src}] Combat -> clicking SKIP",
             )
             return "Combat -> SKIP"
 
@@ -728,6 +743,7 @@ class SimulationRunner:
         if btn_src is None:
             return "WAIT"
         self._last_skip_click_at = None
+        self._combat_skip_log_count = 0
         self._last_battle_at = self._monotonic()
         self._defeat_count_on_stage = 0
         self._auto_form_done_for_stage = False
@@ -746,6 +762,7 @@ class SimulationRunner:
 
     def _handle_defeat(self, hwnd: int, client_size: tuple[int, int]) -> str:
         self._last_skip_click_at = None
+        self._combat_skip_log_count = 0
         if self._defeat_count_on_stage >= self.cfg.simulation.max_defeat_retries:
             btn_src = self._click_node(hwnd, client_size, "result_home", (140, 935))
             if btn_src is None:
@@ -982,6 +999,7 @@ class SimulationRunner:
         if obs.state != ScreenState.COMBAT:
             self._combat_wait_logged = False
             self._combat_skip_clicks = 0
+            self._combat_skip_log_count = 0
 
         self._update_panel(obs.state.value)
 

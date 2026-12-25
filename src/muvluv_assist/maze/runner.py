@@ -105,6 +105,23 @@ _NAMED_VK_MAP: dict[str, int] = {
 }
 
 
+def log_combat_skip_attempt(
+    logger: AssistLogger,
+    count: int,
+    prefix: str,
+    msg: str,
+) -> None:
+    """Log the 1st combat skip at status, repeats at debug, and every 10th at warning."""
+    if count <= 1:
+        logger.status(msg)
+        return
+    logger.debug(msg)
+    if count % 10 == 0:
+        logger.warning(
+            f"[{prefix}] Combat still active after {count} consecutive skip attempts"
+        )
+
+
 def resolve_hotkey_vk(name: str) -> int:
     """Resolve a configured hotkey string (e.g. `'F8'`, `'F9'`) to its Win32 VK code."""
     cleaned = name.strip().upper()
@@ -215,6 +232,7 @@ class MazeRunner:
         self._pending_give_up_confirm: bool = False
         self._area_adjust_steps: int = 0
         self._combat_wait_logged: bool = False
+        self._combat_skip_log_count: int = 0
         self._unknown_wait_logged: bool = False
         self._window_missing_logged: bool = False
         self._capture_failed_logged: bool = False
@@ -603,6 +621,7 @@ class MazeRunner:
     ) -> str:
         self._area_adjust_steps = 0
         self._last_skip_click_at = None
+        self._combat_skip_log_count = 0
         self._last_min_hp_pct = None
         self._reset_auto_give_up_state()
         self._enforce_battle_pacing()
@@ -625,6 +644,17 @@ class MazeRunner:
         get_bgr: Callable[[], np.ndarray | None] | None = None,
     ) -> str:
         if self.cfg.combat.auto_skip:
+            if isinstance(self._tick_live_state, dict):
+                raw_outcome = self._tick_live_state.get("last_battle_outcome")
+                if str(raw_outcome or "").strip():
+                    self._combat_skip_log_count = 0
+                    if not self._combat_wait_logged:
+                        self._combat_wait_logged = True
+                        self.logger.debug(
+                            f"[Run #{self.run_num} | Area {self._area_str()}] Combat ended (outcome={raw_outcome!r}) -> waiting for result overlay"
+                        )
+                    return "WAIT"
+
             can_bridge_skip = getattr(self.cfg.window, "bypass_skip_lock", False) and hasattr(
                 self.input_ctrl, "trigger_battle_skip"
             )
@@ -638,12 +668,19 @@ class MazeRunner:
                     if isinstance(res, dict) and res.get("skipped"):
                         self._last_skip_click_at = now
                         self._combat_wait_logged = False
-                        self.logger.status(
-                            f"[Run #{self.run_num} | Area {self._area_str()}] [MemoryDB] Combat -> skipped via Direct Bridge"
+                        self._combat_skip_log_count += 1
+                        prefix = f"Run #{self.run_num} | Area {self._area_str()}"
+                        log_combat_skip_attempt(
+                            self.logger,
+                            self._combat_skip_log_count,
+                            prefix,
+                            f"[{prefix}] [MemoryDB] Combat -> skipped via Direct Bridge",
                         )
                         return "Combat -> SKIP"
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.logger.debug(
+                        f"[Run #{self.run_num} | Area {self._area_str()}] Direct Bridge battle skip failed: {exc}"
+                    )
 
             ui_skip_pt = (
                 self._tick_ui_match.buttons.get("skip")
@@ -666,8 +703,13 @@ class MazeRunner:
                     if clicked:
                         self._last_skip_click_at = now
                         self._combat_wait_logged = False
-                        self.logger.status(
-                            f"[Run #{self.run_num} | Area {self._area_str()}] [{btn_src}] Combat -> clicked SKIP"
+                        self._combat_skip_log_count += 1
+                        prefix = f"Run #{self.run_num} | Area {self._area_str()}"
+                        log_combat_skip_attempt(
+                            self.logger,
+                            self._combat_skip_log_count,
+                            prefix,
+                            f"[{prefix}] [{btn_src}] Combat -> clicked SKIP",
                         )
                         return "Combat -> SKIP"
                 self.logger.debug(
@@ -691,6 +733,7 @@ class MazeRunner:
         get_bgr: Callable[[], np.ndarray | None] | None = None,
     ) -> str:
         self._last_skip_click_at = None
+        self._combat_skip_log_count = 0
         self._last_battle_at = self._monotonic()
         next_pt = (
             self._tick_ui_match.buttons.get("next")
@@ -715,6 +758,7 @@ class MazeRunner:
         client_size: tuple[int, int],
     ) -> str:
         self._last_skip_click_at = None
+        self._combat_skip_log_count = 0
         if self.cfg.combat.on_defeat == "stop":
             self.logger.status(
                 f"[Run #{self.run_num} | Area {self._area_str()}] DEFEAT (on_defeat='stop') -> stopping cleanly"
@@ -2189,6 +2233,7 @@ class MazeRunner:
         self._unknown_wait_logged = False
         if obs.state != ScreenState.COMBAT:
             self._combat_wait_logged = False
+            self._combat_skip_log_count = 0
         if obs.state != ScreenState.SELECT_ROUTE:
             self._empty_route_polls = 0
         if obs.state != ScreenState.TUNE_UP:
@@ -2355,6 +2400,7 @@ class MazeRunner:
 
 __all__ = [
     "MazeRunner",
+    "log_combat_skip_attempt",
     "make_win32_hotkey_checker",
     "resolve_hotkey_vk",
 ]
