@@ -8,6 +8,7 @@
     <img alt="Version" src="https://img.shields.io/badge/version-2.18.0-00b4d8?style=flat-square">
     <img alt="Python" src="https://img.shields.io/badge/Python-3.14%2B-3776AB?style=flat-square&logo=python&logoColor=white">
     <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square">
+    <a href="https://ko-fi.com/leyddddd"><img alt="Ko-fi" src="https://img.shields.io/badge/Ko--fi-Support%20Me-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white"></a>
 </div>
 </div>
 
