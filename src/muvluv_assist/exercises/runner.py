@@ -20,7 +20,13 @@ from muvluv_assist.maze.runner import (
 )
 from muvluv_assist.maze.states import ScreenObservation, ScreenState, classify_screen
 from muvluv_assist.maze.ui_graph import UiNodeMatch, resolve_ui_graph
-from muvluv_assist.nav import NavStatus, NavigationGraph, ResolvedLocation, ScreenNavigator
+from muvluv_assist.nav import (
+    ActionCycleDetector,
+    NavStatus,
+    NavigationGraph,
+    ResolvedLocation,
+    ScreenNavigator,
+)
 from muvluv_assist.vision.matcher import classify_button_color, has_skip_button
 from muvluv_assist.vision.ocr import OcrEngine
 from muvluv_assist.vision.roi import (
@@ -129,8 +135,9 @@ class ExercisesRunner:
         self._combat_skip_clicks: int = 0
         self._combat_skip_log_count: int = 0
         self._unknown_wait_logged: bool = False
-        self._last_action_key: tuple[ScreenState, str] | None = None
-        self._same_action_count: int = 0
+        self._cycle_detector = ActionCycleDetector(
+            repeat_limit=_STUCK_REPEAT_LIMIT, cycle_pairs=12
+        )
         self._difficulty_cycle_steps: int = 0
 
     def _ui_btn(self, key: str) -> tuple[int, int] | None:
@@ -1040,8 +1047,9 @@ class ExercisesRunner:
             )
             if nav_action is not None:
                 if nav_action in ("WAIT", "STOP"):
-                    self._last_action_key = None
-                    self._same_action_count = 0
+                    self._cycle_detector.reset_streak()
+                    if nav_action == "STOP":
+                        self._cycle_detector.reset()
                     return nav_action
                 action_result = nav_action
             else:
@@ -1078,31 +1086,26 @@ class ExercisesRunner:
                 self.stopped = True
                 return "STOP"
         if action_result in ("WAIT", "STOP", "PAUSED") or obs.state == ScreenState.COMBAT:
-            self._last_action_key = None
-            self._same_action_count = 0
+            if obs.state == ScreenState.COMBAT or action_result == "STOP":
+                self._cycle_detector.reset()
+            else:
+                self._cycle_detector.reset_streak()
             return action_result
 
-        key = (obs.state, action_result)
-        if key == self._last_action_key:
-            self._same_action_count += 1
-        else:
-            self._last_action_key = key
-            self._same_action_count = 1
-
-        if self._same_action_count >= _STUCK_REPEAT_LIMIT:
+        stuck_reason = self._cycle_detector.record((obs.state, action_result))
+        if stuck_reason is not None:
             stall_img, _ = _ensure_frame()
             if stall_img is not None:
                 stall_path = self.logger.save_stall_frame(
                     stall_img, f"exercises_stuck_{obs.state.value.lower()}"
                 )
                 self.logger.status(
-                    f"[Exercises #{self.run_num}] Stuck repeating {obs.state.value} ({action_result}) "
-                    f"{_STUCK_REPEAT_LIMIT}x (saved {stall_path.name}) -> stopping"
+                    f"[Exercises #{self.run_num}] Stuck {stuck_reason} "
+                    f"(saved {stall_path.name}) -> stopping"
                 )
             else:
                 self.logger.status(
-                    f"[Exercises #{self.run_num}] Stuck repeating {obs.state.value} ({action_result}) "
-                    f"{_STUCK_REPEAT_LIMIT}x -> stopping"
+                    f"[Exercises #{self.run_num}] Stuck {stuck_reason} -> stopping"
                 )
             self.aborted = True
             self.stopped = True

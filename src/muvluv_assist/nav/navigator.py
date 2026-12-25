@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -57,6 +58,61 @@ class NavStepResult:
     action: str
     edge: NavEdge | None = None
     node_id: str | None = None
+
+
+class ActionCycleDetector:
+    """Detects consecutive 1-step repeats and 2-step alternating ping-pong cycles."""
+
+    def __init__(self, *, repeat_limit: int = 25, cycle_pairs: int = 12) -> None:
+        if repeat_limit < 1:
+            raise ValueError(f"repeat_limit must be >= 1, got {repeat_limit}")
+        if cycle_pairs < 1:
+            raise ValueError(f"cycle_pairs must be >= 1, got {cycle_pairs}")
+        self.repeat_limit = repeat_limit
+        self.cycle_pairs = cycle_pairs
+        self._last_key: tuple[Any, str] | None = None
+        self._same_count: int = 0
+        self._history: deque[tuple[Any, str]] = deque(maxlen=cycle_pairs * 2)
+
+    @staticmethod
+    def _fmt_state(state: Any) -> str:
+        return state.value if isinstance(state, Enum) else str(state)
+
+    def reset_streak(self) -> None:
+        """Reset only the consecutive identical-action streak (e.g. on WAIT)."""
+        self._last_key = None
+        self._same_count = 0
+
+    def reset(self) -> None:
+        """Clear both streak and 2-step cycle history (e.g. on COMBAT/TUNE_UP)."""
+        self.reset_streak()
+        self._history.clear()
+
+    def record(self, key: tuple[Any, str]) -> str | None:
+        """Record a non-WAIT `(state, action)` key; return a description if stuck."""
+        if key == self._last_key:
+            self._same_count += 1
+        else:
+            self._last_key = key
+            self._same_count = 1
+        self._history.append(key)
+
+        if self._same_count >= self.repeat_limit:
+            return f"repeating {self._fmt_state(key[0])} ({key[1]}) {self.repeat_limit}x"
+
+        window = self.cycle_pairs * 2
+        if len(self._history) == window:
+            a, b = self._history[0], self._history[1]
+            if (
+                a != b
+                and all(self._history[i] == a for i in range(0, window, 2))
+                and all(self._history[i] == b for i in range(1, window, 2))
+            ):
+                return (
+                    f"in 2-step cycle {self._fmt_state(a[0])} ({a[1]}) "
+                    f"<-> {self._fmt_state(b[0])} ({b[1]}) {self.cycle_pairs}x"
+                )
+        return None
 
 
 class ScreenNavigator:
@@ -191,7 +247,10 @@ class ScreenNavigator:
             targets,
             allowed_kinds=set(_NON_CLOSING_EDGE_KINDS),
         )
-        return non_closing_path is None
+        if non_closing_path is None:
+            return True
+        full_path = self.graph.shortest_path(top_window, targets)
+        return full_path is not None and full_path[0].kind == "close_modal"
 
     def step_toward(
         self,

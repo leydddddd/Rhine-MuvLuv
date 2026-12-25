@@ -12,6 +12,7 @@ from muvluv_assist.maze.states import ScreenObservation, ScreenState
 from muvluv_assist.maze.ui_graph import UiNodeMatch, resolve_ui_graph
 from muvluv_assist.nav import (
     ACTIVE_RUN_BARRIER_NODES,
+    ActionCycleDetector,
     EgoGraph,
     NavEdge,
     NavigationGraph,
@@ -73,8 +74,8 @@ def _make_logger(tmp_path: Path) -> AssistLogger:
 
 def test_load_default_graph_and_shortest_path_between_daily_hubs() -> None:
     graph = NavigationGraph.load_default()
-    assert len(graph.nodes) == 51
-    assert len(graph.edges) == 139
+    assert len(graph.nodes) == 52
+    assert len(graph.edges) == 141
     assert isinstance(graph.nodes["Home"], NavNode)
     assert isinstance(graph.edges[0], NavEdge)
 
@@ -994,4 +995,115 @@ def test_screen_navigator_cooldown_wait_does_not_trigger_stuck(tmp_path: Path) -
         assert nav.step_toward("QuestTop", modal_loc, hwnd=101, client_size=CANONICAL_SIZE).status == NavStatus.STEPPED
     finally:
         logger.close()
+
+
+def test_joint_tactic_top_window_navigation_both_directions(tmp_path: Path) -> None:
+    graph = NavigationGraph.load_default()
+    logger = _make_logger(tmp_path)
+    try:
+        jt_ui = {
+            "ok": True,
+            "nav": {
+                "in_transition": False,
+                "active_node": "GameUi/QuestTop",
+                "active_window": "GameUi/JointTacticTopWindow",
+                "window_stack": ["GameUi/JointTacticTopWindow"],
+            },
+            "buttons": [
+                {
+                    "name": "SchoolTacticButton",
+                    "path": "GameUi/JointTacticTopWindow/Layout/Container/SchoolTacticButton",
+                    "text": "",
+                    "x": 640,
+                    "y": 540,
+                    "canvas_order": 20,
+                },
+                {
+                    "name": "JointTacticButton",
+                    "path": "GameUi/JointTacticTopWindow/Layout/Container/JointTacticButton",
+                    "text": "Left: 10",
+                    "x": 1280,
+                    "y": 540,
+                    "canvas_order": 20,
+                },
+                {
+                    "name": "CloseButton",
+                    "path": "Overlay Canvas/SafeArea/GameUi/JointTacticTopWindow/CloseButton",
+                    "text": "",
+                    "x": 1800,
+                    "y": 60,
+                    "canvas_order": 20,
+                },
+            ],
+        }
+        loc_stacked = graph.resolve_location(jt_ui)
+        assert loc_stacked.node_id == "JointTacticTopWindow"
+        assert loc_stacked.screen_state == ScreenState.OUTSIDE_MAZE
+
+        # 1. Targeting SchoolTacticalExercise clicks SchoolTacticButton (does NOT close modal)
+        spy_ex = SpyBridgeInput()
+        nav_ex = ScreenNavigator(graph, spy_ex, logger)
+        res_ex = nav_ex.step_toward(
+            {"SchoolTacticalExercise"}, loc_stacked, hwnd=101, client_size=CANONICAL_SIZE
+        )
+        assert res_ex.status == NavStatus.STEPPED
+        assert (
+            spy_ex.button_clicks[-1][0]
+            == "GameUi/JointTacticTopWindow/Layout/Container/SchoolTacticButton"
+        )
+
+        # 2. Targeting Home or QuestTop closes the modal via CloseButton
+        spy_home = SpyBridgeInput()
+        nav_home = ScreenNavigator(graph, spy_home, logger)
+        res_home = nav_home.step_toward(
+            {"Home"}, loc_stacked, hwnd=101, client_size=CANONICAL_SIZE
+        )
+        assert res_home.status == NavStatus.STEPPED
+        assert (
+            spy_home.button_clicks[-1][0]
+            == "Overlay Canvas/SafeArea/GameUi/JointTacticTopWindow/CloseButton"
+        )
+
+        spy_quest = SpyBridgeInput()
+        nav_quest = ScreenNavigator(graph, spy_quest, logger)
+        res_quest = nav_quest.step_toward(
+            {"QuestTop"}, loc_stacked, hwnd=101, client_size=CANONICAL_SIZE
+        )
+        assert res_quest.status == NavStatus.STEPPED
+        assert (
+            spy_quest.button_clicks[-1][0]
+            == "Overlay Canvas/SafeArea/GameUi/JointTacticTopWindow/CloseButton"
+        )
+    finally:
+        logger.close()
+
+
+def test_action_cycle_detector_two_step_ping_pong_and_resets() -> None:
+    det = ActionCycleDetector(repeat_limit=25, cycle_pairs=12)
+    a = (ScreenState.OUTSIDE_MAZE, "Nav -> TacticExercises")
+    b = (ScreenState.PROMO_POPUP, "Promo -> dismiss")
+
+    for i in range(11):
+        assert det.record(a) is None
+        det.reset_streak()  # Intervening WAIT must not clear ping-pong history
+        assert det.record(b) is None
+
+    assert det.record(a) is None
+    reason = det.record(b)
+    assert reason is not None
+    assert "2-step cycle" in reason
+
+    # Exempt state reset clears history
+    det.reset()
+    assert det.record(a) is None
+    assert det.record(b) is None
+
+    # 1-step repeat does not fire early at 24 and stops at 25
+    det2 = ActionCycleDetector(repeat_limit=25, cycle_pairs=12)
+    for _ in range(24):
+        assert det2.record(a) is None
+    repeat_reason = det2.record(a)
+    assert repeat_reason is not None
+    assert "repeating" in repeat_reason
+
 

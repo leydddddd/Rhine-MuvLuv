@@ -13088,6 +13088,47 @@
           "canvas_order": 10
         }
       ]
+    },
+    "JointTacticTopWindow": {
+      "node_id": "JointTacticTopWindow",
+      "screen_state": "OUTSIDE_MAZE",
+      "kind": "window",
+      "nav_key": "GameUi/JointTacticTopWindow",
+      "scene": "Home",
+      "signature_paths": [
+        "GameUi/JointTacticTopWindow/Layout/Container/SchoolTacticButton",
+        "GameUi/JointTacticTopWindow/Layout/Container/JointTacticButton",
+        "Overlay Canvas/SafeArea/GameUi/JointTacticTopWindow/CloseButton"
+      ],
+      "buttons": [
+        {
+          "role": "popup_close",
+          "name": "CloseButton",
+          "path": "Overlay Canvas/SafeArea/GameUi/JointTacticTopWindow/CloseButton",
+          "text": "",
+          "x": 1800,
+          "y": 60,
+          "canvas_order": 20
+        },
+        {
+          "role": "school_tactics",
+          "name": "SchoolTacticButton",
+          "path": "GameUi/JointTacticTopWindow/Layout/Container/SchoolTacticButton",
+          "text": "",
+          "x": 640,
+          "y": 540,
+          "canvas_order": 20
+        },
+        {
+          "role": "joint_tactics",
+          "name": "JointTacticButton",
+          "path": "GameUi/JointTacticTopWindow/Layout/Container/JointTacticButton",
+          "text": "",
+          "x": 1280,
+          "y": 540,
+          "canvas_order": 20
+        }
+      ]
     }
   },
   "edges": [
@@ -14757,6 +14798,30 @@
         944
       ],
       "cost": 2,
+      "kind": "forward"
+    },
+    {
+      "from": "JointTacticTopWindow",
+      "to": "QuestTop",
+      "role": "popup_close",
+      "button_path": "Overlay Canvas/SafeArea/GameUi/JointTacticTopWindow/CloseButton",
+      "fallback_xy": [
+        1800,
+        60
+      ],
+      "cost": 1,
+      "kind": "close_modal"
+    },
+    {
+      "from": "JointTacticTopWindow",
+      "to": "SchoolTacticalExercise",
+      "role": "school_tactics",
+      "button_path": "GameUi/JointTacticTopWindow/Layout/Container/SchoolTacticButton",
+      "fallback_xy": [
+        640,
+        540
+      ],
+      "cost": 1,
       "kind": "forward"
     }
   ]

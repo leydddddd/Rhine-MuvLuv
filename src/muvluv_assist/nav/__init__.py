@@ -10,10 +10,11 @@ from muvluv_assist.nav.graph import (
     NavNode,
     ResolvedLocation,
 )
-from muvluv_assist.nav.navigator import NavStatus, NavStepResult, ScreenNavigator
+from muvluv_assist.nav.navigator import ActionCycleDetector, NavStatus, NavStepResult, ScreenNavigator
 
 __all__ = [
     "ACTIVE_RUN_BARRIER_NODES",
+    "ActionCycleDetector",
     "EgoGraph",
     "NavEdge",
     "NavNode",

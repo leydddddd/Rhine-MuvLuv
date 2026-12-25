@@ -186,7 +186,11 @@ class MazeRunner:
         )
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
-        from muvluv_assist.nav import NavigationGraph, ScreenNavigator
+        from muvluv_assist.nav import (
+            ActionCycleDetector,
+            NavigationGraph,
+            ScreenNavigator,
+        )
 
         self._nav_graph = NavigationGraph.load_default()
         self._navigator = ScreenNavigator(self._nav_graph, input_ctrl, logger)
@@ -243,8 +247,7 @@ class MazeRunner:
         self._capture_failed_logged: bool = False
         self._empty_route_polls: int = 0
         self._empty_route_retries: int = 0
-        self._last_action_key: tuple[ScreenState, str] | None = None
-        self._same_action_count: int = 0
+        self._cycle_detector = ActionCycleDetector(repeat_limit=25, cycle_pairs=12)
         self._progression_target_area: int | None = (
             cfg.start_area.target_area
             if cfg.start_area.mode == "progression" and cfg.start_area.target_area > 0
@@ -2423,8 +2426,9 @@ class MazeRunner:
             )
             if nav_action is not None:
                 if nav_action in ("WAIT", "STOP"):
-                    self._last_action_key = None
-                    self._same_action_count = 0
+                    self._cycle_detector.reset_streak()
+                    if nav_action == "STOP":
+                        self._cycle_detector.reset()
                     return nav_action
                 action_result = nav_action
             else:
@@ -2444,36 +2448,33 @@ class MazeRunner:
             ScreenState.COMBAT,
             ScreenState.TUNE_UP,
         ):
-            self._last_action_key = None
-            self._same_action_count = 0
+            if (
+                obs.state in (ScreenState.COMBAT, ScreenState.TUNE_UP)
+                or action_result == "STOP"
+            ):
+                self._cycle_detector.reset()
+            else:
+                self._cycle_detector.reset_streak()
             return action_result
 
         if obs.state == ScreenState.LOBBY and action_result.startswith("Adjust area"):
-            self._last_action_key = None
-            self._same_action_count = 0
+            self._cycle_detector.reset()
             return action_result
 
-        key = (obs.state, action_result)
-        if key == self._last_action_key:
-            self._same_action_count += 1
-        else:
-            self._last_action_key = key
-            self._same_action_count = 1
-
-        if self._same_action_count >= 25:
+        stuck_reason = self._cycle_detector.record((obs.state, action_result))
+        if stuck_reason is not None:
             stall_img, _ = _ensure_frame()
             if stall_img is not None:
                 stall_path = self.logger.save_stall_frame(
                     stall_img, f"stuck_{obs.state.value.lower()}"
                 )
                 self.logger.status(
-                    f"[Run #{self.run_num}] Stuck repeating {obs.state.value} ({action_result}) "
-                    f"25x (saved {stall_path.name}) -> stopping"
+                    f"[Run #{self.run_num}] Stuck {stuck_reason} "
+                    f"(saved {stall_path.name}) -> stopping"
                 )
             else:
                 self.logger.status(
-                    f"[Run #{self.run_num}] Stuck repeating {obs.state.value} ({action_result}) "
-                    "25x -> stopping"
+                    f"[Run #{self.run_num}] Stuck {stuck_reason} -> stopping"
                 )
             self.aborted = True
             self.stopped = True

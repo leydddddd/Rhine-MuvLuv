@@ -1321,3 +1321,59 @@ def test_exercises_unreachable_state_times_out_via_check_stall(
     finally:
         logger.close()
 
+
+def test_exercises_two_step_ping_pong_cycle_aborts_cleanly(
+    tmp_path: Path, ocr_engine: OcrEngine
+):
+    blank = Image.new("RGB", CANONICAL_SIZE, (16, 36, 92))
+    promo_ui = {
+        "ok": True,
+        "nav": {
+            "in_transition": False,
+            "active_node": "GameUi/QuestTop",
+            "active_window": "GameUi/NewsPopWindow",
+            "window_stack": ["GameUi/NewsPopWindow"],
+        },
+        "buttons": [
+            {
+                "name": "Button Variant Close",
+                "path": "GameUi/NewsPopWindow/Container/CloseButtonContainer/Button Variant Close",
+                "text": "",
+                "x": 1600,
+                "y": 120,
+                "canvas_order": 20,
+            }
+        ],
+    }
+    uis = [_quest_ui(), promo_ui]
+    idx = [0]
+
+    def _on_click(_xy):
+        idx[0] ^= 1
+
+    win_ctrl = FakeWindowController([blank] * 30)
+    inp = ScriptedBridgeInput(
+        on_click=_on_click,
+        state_fn=lambda: {"ok": True, "in_battle": False, "exercises": {"attempts_left": 1}},
+        ui_fn=lambda: uis[idx[0]],
+    )
+    logger = AssistLogger(tmp_path / "logs_ex_pingpong")
+    try:
+        runner = ExercisesRunner(
+            AppConfig(window=WindowConfig(screenshot_interval_sec=0.0)),
+            win_ctrl,
+            inp,
+            ocr_engine,
+            logger,
+            hotkey_checker=lambda _vk: False,
+            sleep_fn=lambda _s: None,
+        )
+        runner.run(max_steps=30)
+        assert runner.aborted is True
+        assert runner.stopped is True
+        assert len(inp.canonical_points) == 24
+        assert list((tmp_path / "logs_ex_pingpong" / "stalls").glob("*.png"))
+    finally:
+        logger.close()
+
+

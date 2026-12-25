@@ -85,6 +85,8 @@ _NODE_TO_SCREEN_STATE: dict[str, ScreenState] = {
     "RewardModalWindow": ScreenState.PROMO_POPUP,
     "TextModalWindow": ScreenState.PROMO_POPUP,
     "News": ScreenState.PROMO_POPUP,
+    "NewsPopWindow": ScreenState.PROMO_POPUP,
+    "JointTacticTopWindow": ScreenState.OUTSIDE_MAZE,
     "HelpWindow": ScreenState.PROMO_POPUP,
     "TipsTextureWindow": ScreenState.PROMO_POPUP,
     "UserProfileWindow": ScreenState.PROMO_POPUP,
@@ -155,6 +157,8 @@ class _UiContext:
     has_outcome_container: bool
     has_main_quest_ui: bool
     has_scenario_ui: bool
+    has_news_pop: bool = False
+    has_joint_tactic: bool = False
 
 
 def _parse_int_text(txt: str) -> int | None:
@@ -223,6 +227,8 @@ def _extract_entries_and_context(
     has_outcome_container = False
     has_main_quest_ui = False
     has_scenario_ui = False
+    has_news_pop = False
+    has_joint_tactic = False
 
     scale_x = 1.0
     scale_y = 1.0
@@ -270,6 +276,10 @@ def _extract_entries_and_context(
             has_raw_modal = True
         if "result navigation" in path:
             has_result_nav = True
+        if "newspopwindow" in path:
+            has_news_pop = True
+        if "jointtactictopwindow" in path:
+            has_joint_tactic = True
         if "outcomecontainer" in path:
             has_outcome_container = True
         if "schooltacticalexercise" in path or name in (
@@ -302,6 +312,7 @@ def _extract_entries_and_context(
         or has_volunteer_bulk
         or has_idle_activity
         or has_maze_mode_window
+        or has_joint_tactic
     )
     ctx = _UiContext(
         has_auto_party=has_auto_party,
@@ -316,6 +327,8 @@ def _extract_entries_and_context(
         has_outcome_container=has_outcome_container,
         has_main_quest_ui=has_main_quest_ui,
         has_scenario_ui=has_scenario_ui,
+        has_news_pop=has_news_pop,
+        has_joint_tactic=has_joint_tactic,
     )
     return entries, ctx
 
@@ -395,6 +408,9 @@ def resolve_ui_graph(
             "volunteerwindow" in path or "volunteerscrollview" in path
         )
         is_idle_btn = "idleactivitywindow" in path or "idleactivitymodalframe" in path
+        in_joint_tactic = (
+            norm_active_window == "JointTacticTopWindow" or "jointtactictopwindow" in path
+        )
         is_text_modal_btn = (
             "textmodal" in path
             or "modalframe" in path
@@ -628,6 +644,22 @@ def resolve_ui_graph(
             and ("normal" in txt or "normal" in name or "normal" in path)
         ) or (ctx.has_maze_mode_window and txt == "normal"):
             _setdefault_btn("maze_mode_normal", (x, y), raw_path)
+        elif "newspopwindow" in path and (
+            "nextbuttoncontainer" in path or name == "button variant next" or txt == "next"
+        ):
+            _setdefault_btn("next", (x, y), raw_path)
+        elif "newspopwindow" in path and (
+            "closebuttoncontainer" in path or name == "button variant close" or txt == "close"
+        ):
+            _setdefault_btn("popup_close", (x, y), raw_path)
+        elif in_joint_tactic and ("schooltacticbutton" in path or name == "schooltacticbutton"):
+            _setdefault_btn("school_tactics", (x, y), raw_path)
+        elif in_joint_tactic and ("jointtacticbutton" in path or name == "jointtacticbutton"):
+            _setdefault_btn("joint_tactics", (x, y), raw_path)
+        elif "jointtactictopwindow/closebutton" in path or (
+            in_joint_tactic and name == "closebutton"
+        ):
+            _setdefault_btn("popup_close", (x, y), raw_path)
         elif is_reward_btn and txt in ("close", "ok"):
             _set_btn("popup_close", (x, y), raw_path)
         elif txt in ("close", "ok"):
@@ -752,6 +784,9 @@ def resolve_ui_graph(
     elif ctx.has_reward_modal and ("popup_close" in mapped or "close_x" in mapped):
         inferred_state = ScreenState.PROMO_POPUP
         inferred_node_id = "RewardModalWindow"
+    elif ctx.has_news_pop and ("popup_close" in mapped or "next" in mapped):
+        inferred_state = ScreenState.PROMO_POPUP
+        inferred_node_id = "NewsPopWindow"
     elif ctx.has_modal and "modal_ok" in mapped:
         inferred_state = ScreenState.PROMO_POPUP
         inferred_node_id = (
@@ -879,9 +914,14 @@ def resolve_ui_graph(
         or "maze_dive" in mapped
         or ctx.has_maze_mode_window
         or "maze_mode_normal" in mapped
+        or ctx.has_joint_tactic
+        or "school_tactics" in mapped
+        or "joint_tactics" in mapped
     ):
         inferred_state = ScreenState.OUTSIDE_MAZE
-        if ctx.has_maze_mode_window or "maze_mode_normal" in mapped:
+        if ctx.has_joint_tactic or "school_tactics" in mapped or "joint_tactics" in mapped:
+            inferred_node_id = "JointTacticTopWindow"
+        elif ctx.has_maze_mode_window or "maze_mode_normal" in mapped:
             inferred_node_id = "MazeTopWindow"
         elif (
             "quest_extracurricular" in mapped
@@ -903,6 +943,11 @@ def resolve_ui_graph(
 
     if inferred_state is not None and inferred_node_id is None and norm_active_node is not None:
         inferred_node_id = norm_active_node
+
+    if (
+        inferred_node_id == "NewsPopWindow" or norm_active_window == "NewsPopWindow"
+    ) and "next" in mapped:
+        _set_btn("popup_close", mapped["next"], button_paths.get("next", ""))
 
     return UiNodeMatch(
         state=inferred_state,

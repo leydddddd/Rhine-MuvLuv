@@ -2674,4 +2674,136 @@ def test_ui_graph_scenario_isolation_and_roles() -> None:
     assert "skip" not in m_scen_nav.buttons
 
 
+def test_ui_graph_news_pop_window_routes_next_then_close() -> None:
+    next_btn = {
+        "name": "Button Variant Next",
+        "path": "GameUi/NewsPopWindow/Container/NextButtonContainer/Button Variant Next",
+        "text": "",
+        "x": 1200,
+        "y": 900,
+        "canvas_order": 20,
+    }
+    close_btn = {
+        "name": "Button Variant Close",
+        "path": "GameUi/NewsPopWindow/Container/CloseButtonContainer/Button Variant Close",
+        "text": "",
+        "x": 1600,
+        "y": 120,
+        "canvas_order": 20,
+    }
+    slide_ui = {
+        "ok": True,
+        "nav": {
+            "in_transition": False,
+            "active_node": "Home",
+            "active_window": "GameUi/NewsPopWindow",
+            "window_stack": ["GameUi/NewsPopWindow"],
+        },
+        "buttons": [close_btn, next_btn],
+    }
+    m_slide = resolve_ui_graph(slide_ui)
+    assert m_slide.state == ScreenState.PROMO_POPUP
+    assert m_slide.node_id == "NewsPopWindow"
+    assert m_slide.buttons["popup_close"] == (1200, 900)
+    assert (
+        m_slide.button_paths["popup_close"]
+        == "GameUi/NewsPopWindow/Container/NextButtonContainer/Button Variant Next"
+    )
+
+    last_slide_ui = {
+        "ok": True,
+        "nav": {
+            "in_transition": False,
+            "active_node": "Home",
+            "active_window": "GameUi/NewsPopWindow",
+            "window_stack": ["GameUi/NewsPopWindow"],
+        },
+        "buttons": [close_btn],
+    }
+    m_last = resolve_ui_graph(last_slide_ui)
+    assert m_last.state == ScreenState.PROMO_POPUP
+    assert m_last.node_id == "NewsPopWindow"
+    assert m_last.buttons["popup_close"] == (1600, 120)
+    assert (
+        m_last.button_paths["popup_close"]
+        == "GameUi/NewsPopWindow/Container/CloseButtonContainer/Button Variant Close"
+    )
+
+    # Fallback without nav payload still resolves NewsPopWindow and routes Next -> popup_close
+    m_no_nav = resolve_ui_graph({"ok": True, "nav": None, "buttons": [close_btn, next_btn]})
+    assert m_no_nav.state == ScreenState.PROMO_POPUP
+    assert m_no_nav.node_id == "NewsPopWindow"
+    assert m_no_nav.buttons["popup_close"] == (1200, 900)
+
+
+def test_ui_graph_joint_tactic_top_window_resolution() -> None:
+    jt_buttons = [
+        {
+            "name": "JointTacticButton",
+            "path": "GameUi/JointTacticTopWindow/Layout/Container/JointTacticButton",
+            "text": "Left: 10",
+            "x": 1280,
+            "y": 540,
+            "canvas_order": 20,
+        },
+        {
+            "name": "SchoolTacticButton",
+            "path": "GameUi/JointTacticTopWindow/Layout/Container/SchoolTacticButton",
+            "text": "",
+            "x": 640,
+            "y": 540,
+            "canvas_order": 20,
+        },
+        {
+            "name": "CloseButton",
+            "path": "Overlay Canvas/SafeArea/GameUi/JointTacticTopWindow/CloseButton",
+            "text": "",
+            "x": 1800,
+            "y": 60,
+            "canvas_order": 20,
+        },
+        {
+            "name": "TacticExercises",
+            "path": "GameUi/QuestTop/Container/TacticExercises/TacticExercises",
+            "text": "",
+            "x": 1477,
+            "y": 602,
+            "canvas_order": 0,
+        },
+    ]
+    m_nav = resolve_ui_graph(
+        {
+            "ok": True,
+            "nav": {
+                "in_transition": False,
+                "active_node": "GameUi/QuestTop",
+                "active_window": "GameUi/JointTacticTopWindow",
+                "window_stack": ["GameUi/JointTacticTopWindow"],
+            },
+            "buttons": jt_buttons,
+        }
+    )
+    assert m_nav.state == ScreenState.OUTSIDE_MAZE
+    assert m_nav.node_id == "JointTacticTopWindow"
+    assert m_nav.buttons["school_tactics"] == (640, 540)
+    assert (
+        m_nav.button_paths["school_tactics"]
+        == "GameUi/JointTacticTopWindow/Layout/Container/SchoolTacticButton"
+    )
+    assert m_nav.buttons["joint_tactics"] == (1280, 540)
+    assert m_nav.buttons["popup_close"] == (1800, 60)
+    assert (
+        m_nav.button_paths["popup_close"]
+        == "Overlay Canvas/SafeArea/GameUi/JointTacticTopWindow/CloseButton"
+    )
+
+    # Fallback without nav also resolves to JointTacticTopWindow (not QuestTop or PROMO_POPUP)
+    m_no_nav = resolve_ui_graph({"ok": True, "nav": None, "buttons": jt_buttons})
+    assert m_no_nav.state == ScreenState.OUTSIDE_MAZE
+    assert m_no_nav.node_id == "JointTacticTopWindow"
+    assert m_no_nav.buttons["school_tactics"] == (640, 540)
+    assert m_no_nav.buttons["popup_close"] == (1800, 60)
+
+
+
 
