@@ -26,6 +26,8 @@ class AssistLogger:
         verbose: bool = False,
         *,
         on_status: Callable[[str], None] | None = None,
+        on_warning: Callable[[str], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
         on_debug: Callable[[str], None] | None = None,
         on_panel: Callable[[str], None] | None = None,
     ) -> None:
@@ -38,6 +40,8 @@ class AssistLogger:
         self.console = Console()
         self._last_panel_text: str | None = None
         self._on_status = on_status
+        self._on_warning = on_warning
+        self._on_error = on_error
         self._on_debug = on_debug
         self._on_panel = on_panel
 
@@ -82,16 +86,18 @@ class AssistLogger:
         self._status_logger.warning(msg)
         self._debug_logger.warning(msg)
         self.console.print(f"[bold yellow][WARN][/bold yellow] {escape(msg)}")
-        if self._on_status is not None:
-            self._on_status(msg)
+        callback = self._on_warning if self._on_warning is not None else self._on_status
+        if callback is not None:
+            callback(msg)
 
     def error(self, msg: str) -> None:
         """Record an error to status.log, debug.log, and the terminal."""
         self._status_logger.error(msg)
         self._debug_logger.error(msg)
         self.console.print(f"[bold red][ERROR][/bold red] {escape(msg)}")
-        if self._on_status is not None:
-            self._on_status(msg)
+        callback = self._on_error if self._on_error is not None else self._on_status
+        if callback is not None:
+            callback(msg)
 
     def debug(self, msg: str) -> None:
         """Record low-level diagnostic details to debug.log (and console when verbose)."""

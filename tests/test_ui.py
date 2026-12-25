@@ -576,7 +576,7 @@ def test_start_runner_selects_expected_worker_mode(tmp_path: Path, monkeypatch):
 def test_maze_worker_mode_dispatch_and_version(tmp_path: Path, monkeypatch):
     from muvluv_assist import __version__
 
-    assert __version__ == "2.17.1"
+    assert __version__ == "2.18.0"
     dispatched: list[tuple[str, Any]] = []
 
     class DummyWindowCtrl:

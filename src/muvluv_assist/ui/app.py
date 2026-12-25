@@ -561,6 +561,8 @@ class MazeWorker(QThread):
             self.log_dir,
             verbose=self.verbose,
             on_status=lambda msg: self.log_line.emit(f"[INFO] {msg}"),
+            on_warning=lambda msg: self.log_line.emit(f"[WARN] {msg}"),
+            on_error=lambda msg: self.log_line.emit(f"[ERROR] {msg}"),
             on_debug=(lambda msg: self.log_line.emit(f"[DEBUG] {msg}")) if self.verbose else None,
             on_panel=self.panel_updated.emit,
         )

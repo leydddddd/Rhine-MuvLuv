@@ -81,21 +81,36 @@ try {
         throw "PyInstaller is not installed. Run: pip install pyinstaller"
     }
 
+    $DistDir = Join-Path $RepoRoot "dist\MuvLuvAssist"
+    if (Test-Path $DistDir) {
+        Write-Host "Removing stale $DistDir before build..."
+        Remove-Item -Path $DistDir -Recurse -Force
+    }
+
     Write-Host "[3/5] Building dist/MuvLuvAssist via MuvLuvAssist.spec..."
     python -m PyInstaller --clean --noconfirm MuvLuvAssist.spec
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller build failed with exit code $LASTEXITCODE"
     }
 
-    $DistDir = Join-Path $RepoRoot "dist\MuvLuvAssist"
     Write-Host "[4/5] Copying release assets into $DistDir..."
     if ($ResolvedLoaderBin) {
         foreach ($dll in $NativeDlls) {
             Copy-Item -Path (Join-Path $ResolvedLoaderBin $dll) -Destination (Join-Path $DistDir $dll) -Force
         }
     }
-    if (Test-Path "config.yaml") {
-        Copy-Item -Path "config.yaml" -Destination (Join-Path $DistDir "config.yaml") -Force
+    $DefaultConfigOut = Join-Path $DistDir "config.yaml"
+    $HeadConfig = $null
+    try {
+        $HeadConfig = git -C $RepoRoot show HEAD:config.yaml 2>$null
+    } catch {
+        $HeadConfig = $null
+    }
+    if ($LASTEXITCODE -eq 0 -and $HeadConfig) {
+        [System.IO.File]::WriteAllText($DefaultConfigOut, (($HeadConfig -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+        Write-Host "Bundled clean HEAD:config.yaml into $DefaultConfigOut"
+    } elseif (Test-Path "config.yaml") {
+        Copy-Item -Path "config.yaml" -Destination $DefaultConfigOut -Force
     }
 
     $ZipName = "MuvLuvAssist-v$Version-win64.zip"
