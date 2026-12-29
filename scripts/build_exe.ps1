@@ -98,6 +98,21 @@ try {
         foreach ($dll in $NativeDlls) {
             Copy-Item -Path (Join-Path $ResolvedLoaderBin $dll) -Destination (Join-Path $DistDir $dll) -Force
         }
+        $LoaderRootCand = Split-Path (Split-Path $ResolvedLoaderBin -Parent) -Parent
+        $LuaCandidates = @(
+            (Join-Path $LoaderRootCand "bridges\muvluv.lua"),
+            (Join-Path $ResolvedLoaderBin "bridges\muvluv.lua"),
+            (Join-Path $RepoRoot "..\RhinesseLoader\bridges\muvluv.lua")
+        )
+        foreach ($luaSrc in $LuaCandidates) {
+            if ($luaSrc -and (Test-Path $luaSrc -PathType Leaf)) {
+                $BridgesDst = Join-Path $DistDir "bridges"
+                New-Item -ItemType Directory -Path $BridgesDst -Force | Out-Null
+                Copy-Item -Path $luaSrc -Destination (Join-Path $BridgesDst "muvluv.lua") -Force
+                Write-Host "Bundled Lua bridge $luaSrc into $BridgesDst\muvluv.lua"
+                break
+            }
+        }
     }
     $DefaultConfigOut = Join-Path $DistDir "config.yaml"
     $HeadConfig = $null

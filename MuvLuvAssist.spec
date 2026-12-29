@@ -23,6 +23,10 @@ hiddenimports = [
     "rhinesse_loader.injector",
     "rhinesse_loader.session",
     "rhinesse_loader.cli",
+    "rhinesse_loader.gateway",
+    "rhinesse_loader.pipe_transport",
+    "rhinesse_loader.metadata",
+    "rhinesse_loader.preflight",
 ]
 
 _loader_candidates = []
@@ -47,6 +51,9 @@ for _cand in _loader_candidates:
                 datas.append((str(_bin_dir / _dll), "."))
             _bundled_dlls = True
             break
+    _lua_bridge = _loader_root / "bridges" / "muvluv.lua"
+    if _lua_bridge.is_file():
+        datas.append((str(_lua_bridge), "bridges"))
     _loader_py = _loader_root / "python"
     if _loader_py.is_dir():
         pathex.append(str(_loader_py))
