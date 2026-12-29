@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import sys
+import threading
 import time
+from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,8 +18,38 @@ import urllib.request
 INJECTOR_DLL_NAME = "RhinesseInjector.dll"
 CORE_DLL_NAME = "RhinesseCore.dll"
 NATIVE_PLUGIN_DLL_NAME = "MuvLuvNative.dll"
+LUA_BRIDGE_SCRIPT_NAME = "muvluv.lua"
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:8766"
 DEFAULT_PROCESS_NAME = "muv_luv_girlsgardenx_cl.exe"
+
+_sessions_lock = threading.Lock()
+_active_sessions: dict[int, Any] = {}
+
+
+def _close_session_quietly(sess: Any) -> None:
+    if sess is not None and hasattr(sess, "close"):
+        try:
+            sess.close()
+        except Exception:  # noqa: BLE001 - best-effort gateway cleanup
+            pass
+
+
+def close_active_gateway(port: int) -> None:
+    """Close and remove any retained out-of-process HTTP gateway session for ``port``."""
+    with _sessions_lock:
+        sess = _active_sessions.pop(int(port), None)
+    _close_session_quietly(sess)
+
+
+def _close_all_active_gateways() -> None:
+    with _sessions_lock:
+        sessions = list(_active_sessions.values())
+        _active_sessions.clear()
+    for sess in sessions:
+        _close_session_quietly(sess)
+
+
+atexit.register(_close_all_active_gateways)
 
 
 @dataclass(frozen=True)
@@ -123,6 +156,50 @@ def find_rhinesse_artifacts(loader_dir: str = "") -> tuple[Path | None, Path | N
     return injector_path, plugin_path
 
 
+def find_rhinesse_lua_bridge(loader_dir: str = "") -> Path | None:
+    """Locate ``bridges/muvluv.lua`` across configured, frozen, or sibling paths."""
+    candidates: list[Path] = []
+
+    def _add_lua_base(raw_dir: str) -> None:
+        cleaned = raw_dir.strip()
+        if not cleaned:
+            return
+        base = Path(cleaned)
+        candidates.append(base / "bridges" / LUA_BRIDGE_SCRIPT_NAME)
+        candidates.append(base / LUA_BRIDGE_SCRIPT_NAME)
+        candidates.append(base / ".." / ".." / "bridges" / LUA_BRIDGE_SCRIPT_NAME)
+
+    if loader_dir:
+        _add_lua_base(loader_dir)
+
+    env_dir = os.environ.get("RHINESSE_LOADER_DIR", "")
+    if env_dir:
+        _add_lua_base(env_dir)
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        mei = Path(meipass)
+        candidates.append(mei / "bridges" / LUA_BRIDGE_SCRIPT_NAME)
+        candidates.append(mei / LUA_BRIDGE_SCRIPT_NAME)
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "bridges" / LUA_BRIDGE_SCRIPT_NAME)
+        candidates.append(exe_dir / LUA_BRIDGE_SCRIPT_NAME)
+
+    resolved_file = Path(__file__).resolve()
+    parents = resolved_file.parents
+    if len(parents) > 3:
+        candidates.append(parents[3] / "RhinesseLoader" / "bridges" / LUA_BRIDGE_SCRIPT_NAME)
+    candidates.append(Path.cwd() / ".." / "RhinesseLoader" / "bridges" / LUA_BRIDGE_SCRIPT_NAME)
+    if len(parents) > 5:
+        candidates.append(parents[5] / "RhinesseLoader" / "bridges" / LUA_BRIDGE_SCRIPT_NAME)
+
+    for candidate in _dedupe_paths(candidates):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def find_rhinesse_python_root(loader_dir: str = "") -> Path | None:
     """Locate ``RhinesseLoader/python`` containing the ``rhinesse_loader`` package."""
     candidates: list[Path] = []
@@ -201,8 +278,9 @@ def ensure_native_bridge_attached(
     delivery_mode: str = "manual_map",
     loader_dir: str = "",
     timeout_sec: float = 15.0,
+    prefer_lua: bool = True,
 ) -> NativeAttachResult:
-    """Idempotently attach ``MuvLuvNative.dll`` via ``RhinesseLoader`` if bridge isn't already healthy."""
+    """Idempotently attach ``muvluv.lua`` (or fallback ``MuvLuvNative.dll``) via ``RhinesseLoader``."""
     port = parse_bridge_port(bridge_url)
 
     if is_bridge_healthy(bridge_url):
@@ -215,12 +293,13 @@ def ensure_native_bridge_attached(
         )
 
     injector_dll, plugin_dll = find_rhinesse_artifacts(loader_dir)
+    lua_script = find_rhinesse_lua_bridge(loader_dir) if prefer_lua else None
     missing: list[str] = []
     if injector_dll is None:
         missing.append(INJECTOR_DLL_NAME)
     elif not (injector_dll.parent / CORE_DLL_NAME).is_file():
         missing.append(CORE_DLL_NAME)
-    if plugin_dll is None:
+    if lua_script is None and plugin_dll is None:
         missing.append(NATIVE_PLUGIN_DLL_NAME)
     if missing:
         return NativeAttachResult(
@@ -237,17 +316,27 @@ def ensure_native_bridge_attached(
             ),
         )
 
+    # Clear any stale retained gateway on this port before starting a fresh one.
+    close_active_gateway(port)
+
+    attach_kwargs: dict[str, Any] = {
+        "mode": delivery_mode,
+        "port": port,
+        "start_gateway": True,
+        "wipe_headers": (delivery_mode == "manual_map"),
+        "timeout": timeout_sec,
+        "injector_dll": str(injector_dll),
+    }
+    if lua_script is not None:
+        attach_kwargs["scripts"] = [str(lua_script)]
+        bridge_mode = "lua"
+    else:
+        attach_kwargs["plugins"] = [str(plugin_dll)]
+        bridge_mode = "native"
+
     try:
         client_cls = _import_rhinesse_client(loader_dir)
-        sess = client_cls.attach(
-            process_name,
-            mode=delivery_mode,
-            port=port,
-            plugins=[str(plugin_dll)],
-            wipe_headers=(delivery_mode == "manual_map"),
-            timeout=timeout_sec,
-            injector_dll=str(injector_dll),
-        )
+        sess = client_cls.attach(process_name, **attach_kwargs)
     except Exception as exc:  # noqa: BLE001 - never crash callers
         return NativeAttachResult(
             ok=False,
@@ -263,25 +352,37 @@ def ensure_native_bridge_attached(
         time.sleep(0.1)
         healthy = is_bridge_healthy(bridge_url)
 
+    bound_port = int(getattr(sess, "port", 0) or port)
+
     if not healthy:
+        _close_session_quietly(sess)
         return NativeAttachResult(
             ok=False,
-            port=sess.port,
+            port=bound_port,
             pid=sess.pid,
             already_attached=sess.already_attached,
             message=(
-                f"Attached (pid={sess.pid}, port={sess.port}) but bridge /health "
+                f"Attached (pid={sess.pid}, port={bound_port}) but bridge /health "
                 "did not become ready within 3s."
             ),
         )
 
+    with _sessions_lock:
+        prev = _active_sessions.get(bound_port)
+        _active_sessions[bound_port] = sess
+    if prev is not None and prev is not sess:
+        _close_session_quietly(prev)
+
     state_label = "already attached" if sess.already_attached else f"attached via {delivery_mode}"
     return NativeAttachResult(
         ok=True,
-        port=sess.port,
+        port=bound_port,
         pid=sess.pid,
         already_attached=sess.already_attached,
-        message=f"Native bridge {state_label} (pid={sess.pid}, port={sess.port}).",
+        message=(
+            f"Native bridge ({bridge_mode}) {state_label} "
+            f"(pid={sess.pid}, port={bound_port})."
+        ),
     )
 
 
@@ -307,6 +408,7 @@ def detach_native_bridge(
             raw = resp.read().decode("utf-8")
             payload = json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
+        exc.close()
         return NativeAttachResult(
             ok=False,
             port=port,
@@ -318,6 +420,7 @@ def detach_native_bridge(
             ),
         )
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        close_active_gateway(port)
         return NativeAttachResult(
             ok=False,
             port=port,
@@ -326,6 +429,7 @@ def detach_native_bridge(
             message=f"Native bridge unreachable at {base}/core/detach: {exc}",
         )
 
+    close_active_gateway(port)
     status = payload.get("status", "detaching") if isinstance(payload, dict) else "detaching"
     return NativeAttachResult(
         ok=True,

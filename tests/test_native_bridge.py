@@ -23,15 +23,25 @@ from muvluv_assist.config import (
 from muvluv_assist.native_bridge import (
     CORE_DLL_NAME,
     INJECTOR_DLL_NAME,
+    LUA_BRIDGE_SCRIPT_NAME,
     NATIVE_PLUGIN_DLL_NAME,
     NativeAttachResult,
+    close_active_gateway,
     detach_native_bridge,
     ensure_native_bridge_attached,
     find_rhinesse_artifacts,
+    find_rhinesse_lua_bridge,
     find_rhinesse_python_root,
     is_bridge_healthy,
     parse_bridge_port,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_active_sessions():
+    native_bridge._close_all_active_gateways()
+    yield
+    native_bridge._close_all_active_gateways()
 
 
 def _touch(path: Path, data: bytes = b"stub") -> Path:
@@ -142,6 +152,59 @@ def test_find_rhinesse_python_root_explicit_env_and_sibling(tmp_path: Path, monk
     assert find_rhinesse_python_root(str(tmp_path / "exp_loader")) == exp_py.resolve()
 
 
+def test_find_rhinesse_lua_bridge_explicit_env_frozen_and_sibling(tmp_path: Path, monkeypatch):
+    isolated_repo = tmp_path / "ws" / "RhineMuvLuv"
+    fake_file = isolated_repo / "src" / "muvluv_assist" / "native_bridge.py"
+    _touch(fake_file, b"")
+    monkeypatch.setattr(native_bridge, "__file__", str(fake_file))
+    monkeypatch.chdir(isolated_repo)
+    monkeypatch.delenv("RHINESSE_LOADER_DIR", raising=False)
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+
+    assert find_rhinesse_lua_bridge() is None
+
+    # 4a. Sibling RhinesseLoader/bridges/muvluv.lua from normal repo
+    sib_lua = _touch(tmp_path / "ws" / "RhinesseLoader" / "bridges" / LUA_BRIDGE_SCRIPT_NAME, b"-- lua")
+    assert find_rhinesse_lua_bridge() == sib_lua.resolve()
+
+    # 4b. Sibling RhinesseLoader/bridges/muvluv.lua from .worktrees/<branch>
+    wt_file = isolated_repo / ".worktrees" / "v3-lua-gateway" / "src" / "muvluv_assist" / "native_bridge.py"
+    _touch(wt_file, b"")
+    monkeypatch.setattr(native_bridge, "__file__", str(wt_file))
+    monkeypatch.chdir(isolated_repo / ".worktrees" / "v3-lua-gateway")
+    assert find_rhinesse_lua_bridge() == sib_lua.resolve()
+
+    # 3. Frozen bundle (_MEIPASS and exe_dir, both bridges/ and flat)
+    exe_dir = tmp_path / "exe_dir"
+    fake_exe = _touch(exe_dir / "MuvLuvAssist.exe")
+    exe_lua = _touch(exe_dir / "bridges" / LUA_BRIDGE_SCRIPT_NAME, b"-- exe")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+    assert find_rhinesse_lua_bridge() == exe_lua.resolve()
+
+    mei_dir = tmp_path / "meipass"
+    mei_lua = _touch(mei_dir / LUA_BRIDGE_SCRIPT_NAME, b"-- mei")
+    monkeypatch.setattr(sys, "_MEIPASS", str(mei_dir), raising=False)
+    assert find_rhinesse_lua_bridge() == mei_lua.resolve()
+
+    mei_bridges_lua = _touch(mei_dir / "bridges" / LUA_BRIDGE_SCRIPT_NAME, b"-- mei-bridges")
+    assert find_rhinesse_lua_bridge() == mei_bridges_lua.resolve()
+
+    # 2. Env var RHINESSE_LOADER_DIR (<dir>/../../bridges/muvluv.lua and <dir>/bridges/muvluv.lua)
+    env_root = tmp_path / "env_loader"
+    env_bin = env_root / "build" / "bin"
+    env_bin.mkdir(parents=True, exist_ok=True)
+    env_lua = _touch(env_root / "bridges" / LUA_BRIDGE_SCRIPT_NAME, b"-- env")
+    monkeypatch.setenv("RHINESSE_LOADER_DIR", str(env_bin))
+    assert find_rhinesse_lua_bridge() == env_lua.resolve()
+
+    # 1. Explicit loader_dir overrides everything
+    exp_root = tmp_path / "exp_loader"
+    exp_lua = _touch(exp_root / LUA_BRIDGE_SCRIPT_NAME, b"-- exp")
+    assert find_rhinesse_lua_bridge(str(exp_root)) == exp_lua.resolve()
+
+
 def test_is_bridge_healthy_variants(monkeypatch):
     seen_urls: list[str] = []
 
@@ -203,6 +266,7 @@ def test_ensure_native_bridge_attached_fresh_modes(
     _touch(tmp_path / CORE_DLL_NAME)
     plug = _touch(tmp_path / NATIVE_PLUGIN_DLL_NAME)
     monkeypatch.setattr(native_bridge, "find_rhinesse_artifacts", lambda _dir="": (inj, plug))
+    monkeypatch.setattr(native_bridge, "find_rhinesse_lua_bridge", lambda _dir="": None)
 
     health_checks = {"count": 0}
 
@@ -220,6 +284,9 @@ def test_ensure_native_bridge_attached_fresh_modes(
         port = 8766
         pid = 4242
         already_attached = False
+
+        def close(self):
+            pass
 
     class FakeRhinesseClient:
         @classmethod
@@ -241,19 +308,145 @@ def test_ensure_native_bridge_attached_fresh_modes(
     assert res.port == 8766
     assert res.pid == 4242
     assert res.already_attached is False
+    assert f"attached via {delivery_mode}" in res.message
+    assert "(native)" in res.message
     assert len(attach_calls) == 1
     args, kwargs = attach_calls[0]
     assert args == ("game.exe",)
     assert kwargs["mode"] == delivery_mode
     assert kwargs["port"] == 8766
+    assert kwargs["start_gateway"] is True
     assert kwargs["plugins"] == [str(plug)]
+    assert "scripts" not in kwargs
     assert kwargs["wipe_headers"] is (delivery_mode == "manual_map")
     assert kwargs["timeout"] == 12.0
     assert kwargs["injector_dll"] == str(inj)
 
 
+def test_ensure_native_bridge_attached_prefers_lua_and_retains_session(
+    tmp_path: Path, monkeypatch
+):
+    inj = _touch(tmp_path / INJECTOR_DLL_NAME)
+    _touch(tmp_path / CORE_DLL_NAME)
+    lua_path = _touch(tmp_path / "bridges" / LUA_BRIDGE_SCRIPT_NAME, b"-- muvluv")
+    # No MuvLuvNative.dll required when muvluv.lua is present!
+    monkeypatch.setattr(native_bridge, "find_rhinesse_artifacts", lambda _dir="": (inj, None))
+    monkeypatch.setattr(native_bridge, "find_rhinesse_lua_bridge", lambda _dir="": lua_path)
+
+    events: list[str] = []
+
+    class StaleSession:
+        def close(self):
+            events.append("stale_closed")
+
+    native_bridge._active_sessions[8766] = StaleSession()
+
+    health_checks = {"count": 0}
+
+    def fake_health(_url: str) -> bool:
+        health_checks["count"] += 1
+        return health_checks["count"] >= 2
+
+    monkeypatch.setattr(native_bridge, "is_bridge_healthy", fake_health)
+    monkeypatch.setattr(native_bridge.time, "sleep", lambda _s: None)
+
+    attach_calls: list[tuple[tuple, dict]] = []
+
+    class NewSession:
+        port = 8766
+        pid = 5150
+        already_attached = False
+
+        def close(self):
+            events.append("new_closed")
+
+    new_session = NewSession()
+
+    class FakeRhinesseClient:
+        @classmethod
+        def attach(cls, *args, **kwargs):
+            events.append("attach_called")
+            attach_calls.append((args, kwargs))
+            return new_session
+
+    fake_mod = types.ModuleType("rhinesse_loader")
+    fake_mod.RhinesseClient = FakeRhinesseClient
+    monkeypatch.setitem(sys.modules, "rhinesse_loader", fake_mod)
+
+    res = ensure_native_bridge_attached(
+        bridge_url="http://127.0.0.1:8766",
+        process_name="game.exe",
+    )
+    assert res.ok is True
+    assert res.port == 8766
+    assert res.pid == 5150
+    assert "(lua)" in res.message
+    assert "attached via manual_map" in res.message
+    assert events == ["stale_closed", "attach_called"]
+    assert native_bridge._active_sessions[8766] is new_session
+
+    _, kwargs = attach_calls[0]
+    assert kwargs["start_gateway"] is True
+    assert kwargs["scripts"] == [str(lua_path)]
+    assert "plugins" not in kwargs
+
+    # prefer_lua=False skips muvluv.lua and requires/uses MuvLuvNative.dll
+    plug = _touch(tmp_path / NATIVE_PLUGIN_DLL_NAME)
+    monkeypatch.setattr(native_bridge, "find_rhinesse_artifacts", lambda _dir="": (inj, plug))
+    health_checks["count"] = 0
+    res_native = ensure_native_bridge_attached(
+        bridge_url="http://127.0.0.1:8766",
+        process_name="game.exe",
+        prefer_lua=False,
+    )
+    assert res_native.ok is True
+    assert "(native)" in res_native.message
+    assert events == ["stale_closed", "attach_called", "new_closed", "attach_called"]
+
+
+def test_ensure_native_bridge_attached_health_timeout_closes_session(
+    tmp_path: Path, monkeypatch
+):
+    inj = _touch(tmp_path / INJECTOR_DLL_NAME)
+    _touch(tmp_path / CORE_DLL_NAME)
+    lua_path = _touch(tmp_path / "bridges" / LUA_BRIDGE_SCRIPT_NAME, b"-- muvluv")
+    monkeypatch.setattr(native_bridge, "find_rhinesse_artifacts", lambda _dir="": (inj, None))
+    monkeypatch.setattr(native_bridge, "find_rhinesse_lua_bridge", lambda _dir="": lua_path)
+    monkeypatch.setattr(native_bridge, "is_bridge_healthy", lambda _url: False)
+    monkeypatch.setattr(native_bridge.time, "sleep", lambda _s: None)
+
+    ticks = iter([0.0, 0.5, 4.0])
+    monkeypatch.setattr(native_bridge.time, "monotonic", lambda: next(ticks, 10.0))
+
+    closed = {"count": 0}
+
+    class FailingHealthSession:
+        port = 8766
+        pid = 9001
+        already_attached = False
+
+        def close(self):
+            closed["count"] += 1
+
+    class FakeRhinesseClient:
+        @classmethod
+        def attach(cls, *_args, **_kwargs):
+            return FailingHealthSession()
+
+    fake_mod = types.ModuleType("rhinesse_loader")
+    fake_mod.RhinesseClient = FakeRhinesseClient
+    monkeypatch.setitem(sys.modules, "rhinesse_loader", fake_mod)
+
+    res = ensure_native_bridge_attached(bridge_url="http://127.0.0.1:8766")
+    assert res.ok is False
+    assert "did not become ready within 3s" in res.message
+    assert closed["count"] == 1
+    assert 8766 not in native_bridge._active_sessions
+
+
 def test_ensure_native_bridge_attached_missing_dlls_and_error(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(native_bridge, "is_bridge_healthy", lambda _url: False)
+    monkeypatch.setattr(native_bridge, "find_rhinesse_lua_bridge", lambda _dir="": None)
     inj = _touch(tmp_path / INJECTOR_DLL_NAME)
     monkeypatch.setattr(native_bridge, "find_rhinesse_artifacts", lambda _dir="": (inj, None))
 
@@ -322,6 +515,52 @@ def test_detach_native_bridge_success_http_error_and_unreachable(monkeypatch):
     res_conn = detach_native_bridge()
     assert res_conn.ok is False
     assert "unreachable" in res_conn.message.lower()
+
+
+def test_detach_native_bridge_closes_retained_gateway_and_atexit(monkeypatch):
+    events: list[str] = []
+
+    class TrackedSession:
+        def __init__(self, label: str, fail_close: bool = False) -> None:
+            self.label = label
+            self.fail_close = fail_close
+
+        def close(self) -> None:
+            events.append(f"close:{self.label}")
+            if self.fail_close:
+                raise RuntimeError("boom")
+
+    native_bridge._active_sessions[8766] = TrackedSession("s1")
+    monkeypatch.setattr(
+        native_bridge.urllib.request,
+        "urlopen",
+        lambda _req, timeout=3.0: _FakeHttpResponse({"status": "detaching"}),
+    )
+    res_ok = detach_native_bridge(bridge_url="http://127.0.0.1:8766")
+    assert res_ok.ok is True
+    assert events == ["close:s1"]
+    assert 8766 not in native_bridge._active_sessions
+
+    # Unreachable detach also cleans up a stale session safely (and swallows close() errors)
+    native_bridge._active_sessions[8766] = TrackedSession("s2", fail_close=True)
+
+    def fake_url_err(_req, timeout=3.0):
+        raise urllib.error.URLError("refused")
+
+    monkeypatch.setattr(native_bridge.urllib.request, "urlopen", fake_url_err)
+    res_err = detach_native_bridge(bridge_url="http://127.0.0.1:8766")
+    assert res_err.ok is False
+    assert events == ["close:s1", "close:s2"]
+    assert 8766 not in native_bridge._active_sessions
+
+    # close_active_gateway and atexit cleanup
+    native_bridge._active_sessions[8770] = TrackedSession("s3")
+    native_bridge._active_sessions[8771] = TrackedSession("s4", fail_close=True)
+    close_active_gateway(8770)
+    assert 8770 not in native_bridge._active_sessions
+    native_bridge._close_all_active_gateways()
+    assert native_bridge._active_sessions == {}
+    assert events == ["close:s1", "close:s2", "close:s3", "close:s4"]
 
 
 def test_window_config_native_bridge_roundtrip_and_validation(tmp_path: Path):
