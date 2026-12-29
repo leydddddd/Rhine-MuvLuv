@@ -516,6 +516,8 @@ class MazeWorker(QThread):
         runner_fn: Callable[[AppConfig, AssistLogger, Callable[[int], bool]], int] | None = None,
         parent: QWidget | None = None,
         mode: str = "maze",
+        restore_time_scale: float = 1.0,
+        restore_bypass_skip: bool | None = None,
     ) -> None:
         super().__init__(parent)
         self.cfg = deepcopy(cfg)
@@ -523,6 +525,8 @@ class MazeWorker(QThread):
         self.verbose = verbose
         self._runner_fn = runner_fn
         self.mode = mode
+        self._restore_time_scale = float(restore_time_scale)
+        self._restore_bypass_skip = restore_bypass_skip
         self._lock = threading.Lock()
         self._pause_pulses = 0
         self._stop_pulses = 0
@@ -754,7 +758,12 @@ class MazeWorker(QThread):
         finally:
             if bridge_ctrl is not None:
                 try:
-                    bridge_ctrl.apply_battle_config(self.cfg.window.bypass_skip_lock, 1.0)
+                    restore_bypass = (
+                        self.cfg.window.bypass_skip_lock
+                        if self._restore_bypass_skip is None
+                        else bool(self._restore_bypass_skip)
+                    )
+                    bridge_ctrl.apply_battle_config(restore_bypass, self._restore_time_scale)
                 except Exception as exc:
                     logger.debug(f"[NativeBridge] apply_battle_config failed: {exc}")
             logger.close()
@@ -1002,6 +1011,8 @@ class MainWindow(QMainWindow):
         self._worker_factory = worker_factory
         self._worker: MazeWorker | None = None
         self._status_refresh_thread: threading.Thread | None = None
+        self._manual_speed_active: bool = False
+        self._loading_config: bool = False
 
         if self.config_path.is_file():
             self.cfg = load_config(self.config_path)
@@ -1911,6 +1922,7 @@ class MainWindow(QMainWindow):
         self.bridge_bypass_skip_check = QCheckBox("Bypass Animation", battle_box)
         apply_no_focus(self.bridge_bypass_skip_check)
         self.bridge_bypass_skip_check.setChecked(bool(self.cfg.window.bypass_skip_lock))
+        self.bridge_bypass_skip_check.toggled.connect(self._on_manual_speed_settings_changed)
         battle_layout.addWidget(self.bridge_bypass_skip_check)
 
         spd_row = QHBoxLayout()
@@ -1928,8 +1940,28 @@ class MainWindow(QMainWindow):
         self.bridge_time_scale_spin.setValue(
             max(MIN_TIME_SCALE, min(MAX_TIME_SCALE, float(self.cfg.window.battle_time_scale)))
         )
+        self.bridge_time_scale_spin.valueChanged.connect(self._on_manual_speed_settings_changed)
         spd_row.addWidget(self.bridge_time_scale_spin)
         battle_layout.addLayout(spd_row)
+
+        manual_speed_row = QHBoxLayout()
+        manual_speed_row.setSpacing(6)
+        self.bridge_manual_speed_btn = QPushButton("Manual Play Speed-Up: OFF", battle_box)
+        self.bridge_manual_speed_btn.setCheckable(True)
+        self.bridge_manual_speed_btn.setObjectName("ActionSecondary")
+        apply_no_focus(self.bridge_manual_speed_btn)
+        self.bridge_manual_speed_btn.toggled.connect(self._manual_speed_toggled)
+        manual_speed_row.addWidget(self.bridge_manual_speed_btn, 1)
+
+        self.bridge_manual_speed_help = make_help_badge(
+            "Applies Global Speed Modifier (and Bypass Animation if checked) immediately "
+            "to the running game via Direct Bridge so you can play manually at higher "
+            "speed without running automation. Resets to 1.0x when toggled off or when "
+            "closing the app.",
+            battle_box,
+        )
+        manual_speed_row.addWidget(self.bridge_manual_speed_help)
+        battle_layout.addLayout(manual_speed_row)
 
         int_row = QHBoxLayout()
         int_row.setSpacing(6)
@@ -1994,10 +2026,14 @@ class MainWindow(QMainWindow):
 
     def _update_bridge_options_enabled(self) -> None:
         is_bridge = str(self.execution_mode_combo.currentData() or "") == "direct_bridge"
+        if not is_bridge and self._manual_speed_active:
+            self._apply_manual_speed_to_bridge(enabled=False, show_error_dialog=False)
+            self._set_manual_speed_ui_state(False)
         self.bridge_options_box.setEnabled(True)
         for widget in (
             self.bridge_bypass_skip_check,
             self.bridge_time_scale_spin,
+            self.bridge_manual_speed_btn,
             self.bridge_min_interval_spin,
             self.bridge_toggle_noa_btn,
         ):
@@ -2961,10 +2997,16 @@ class MainWindow(QMainWindow):
         self.dry_run_check.setChecked(bool(cfg.window.dry_run))
         exec_idx = self.execution_mode_combo.findData(cfg.window.execution_mode)
         self.execution_mode_combo.setCurrentIndex(max(0, exec_idx))
-        self.bridge_bypass_skip_check.setChecked(bool(cfg.window.bypass_skip_lock))
-        self.bridge_time_scale_spin.setValue(
-            max(MIN_TIME_SCALE, min(MAX_TIME_SCALE, float(cfg.window.battle_time_scale)))
-        )
+        self._loading_config = True
+        try:
+            self.bridge_bypass_skip_check.setChecked(bool(cfg.window.bypass_skip_lock))
+            self.bridge_time_scale_spin.setValue(
+                max(MIN_TIME_SCALE, min(MAX_TIME_SCALE, float(cfg.window.battle_time_scale)))
+            )
+        finally:
+            self._loading_config = False
+        if self._manual_speed_active:
+            self._on_manual_speed_settings_changed()
         self.bridge_min_interval_spin.setValue(max(0.0, float(cfg.window.min_battle_interval_sec)))
 
         tower_idx = self.sim_tower_combo.findData(cfg.simulation.tower)
@@ -3131,6 +3173,89 @@ class MainWindow(QMainWindow):
     def append_log(self, line: str) -> None:
         self.log_output.appendPlainText(line)
 
+    def _set_manual_speed_ui_state(self, active: bool, speed: float | None = None) -> None:
+        self._manual_speed_active = bool(active)
+        eff_speed = float(self.bridge_time_scale_spin.value()) if speed is None else float(speed)
+        self.bridge_manual_speed_btn.blockSignals(True)
+        try:
+            self.bridge_manual_speed_btn.setChecked(self._manual_speed_active)
+            self.bridge_manual_speed_btn.setText(
+                f"Manual Play Speed-Up: ON ({eff_speed:.1f}x)"
+                if self._manual_speed_active
+                else "Manual Play Speed-Up: OFF"
+            )
+        finally:
+            self.bridge_manual_speed_btn.blockSignals(False)
+
+    def _apply_manual_speed_to_bridge(self, *, enabled: bool, show_error_dialog: bool = True) -> bool:
+        if enabled:
+            target_bypass = self.bridge_bypass_skip_check.isChecked()
+            target_scale = float(self.bridge_time_scale_spin.value())
+        else:
+            target_bypass = False
+            target_scale = 1.0
+        try:
+            if enabled and getattr(self.cfg.window, "native_attach", True):
+                attach_res = ensure_native_bridge_attached(
+                    bridge_url=self.cfg.window.bridge_url,
+                    process_name=self.cfg.window.process_name,
+                    delivery_mode=self.cfg.window.native_delivery_mode,
+                    loader_dir=self.cfg.window.native_loader_dir,
+                )
+                level = "INFO" if attach_res.ok else "WARN"
+                attach_msg = f"[NativeBridge] {attach_res.message}"
+                self.append_log(f"[{level}] {attach_msg}")
+                self._log_bridge_event(level, attach_msg)
+            ctrl = DirectBridgeInputController(
+                cooldown_sec=0.0,
+                bridge_url=self.cfg.window.bridge_url,
+                timeout_sec=self.cfg.window.bridge_timeout_sec,
+            )
+            ctrl.apply_battle_config(target_bypass, target_scale)
+            if enabled:
+                msg = (
+                    f"[ManualSpeed] Enabled (speed={target_scale:.1f}x, "
+                    f"bypass_animation={target_bypass})"
+                )
+                self.append_log(f"[INFO] {msg}")
+                self._log_bridge_event("INFO", msg)
+                if target_scale <= 1.0 and not target_bypass:
+                    hint = (
+                        "[ManualSpeed] Global Speed Modifier is 1.0x — raise it above 1.0x "
+                        "or check Bypass Animation to speed up manual play"
+                    )
+                    self.append_log(f"[INFO] {hint}")
+                    self._log_bridge_event("INFO", hint)
+            else:
+                msg = "[ManualSpeed] Disabled (reset speed=1.0x, bypass_animation=False)"
+                self.append_log(f"[INFO] {msg}")
+                self._log_bridge_event("INFO", msg)
+            return True
+        except Exception as exc:
+            err_msg = f"[ManualSpeed] {exc}"
+            self.append_log(f"[WARN] {err_msg}")
+            self._log_bridge_event("WARN", err_msg)
+            if show_error_dialog:
+                QMessageBox.warning(self, "Manual Play Speed-Up", str(exc))
+            return False
+
+    def _manual_speed_toggled(self, checked: bool) -> None:
+        if checked:
+            if self._apply_manual_speed_to_bridge(enabled=True, show_error_dialog=True):
+                self._set_manual_speed_ui_state(True, float(self.bridge_time_scale_spin.value()))
+            else:
+                self._set_manual_speed_ui_state(False)
+        else:
+            self._apply_manual_speed_to_bridge(enabled=False, show_error_dialog=False)
+            self._set_manual_speed_ui_state(False)
+
+    def _on_manual_speed_settings_changed(self, *_args: object) -> None:
+        if self._loading_config or not self._manual_speed_active:
+            return
+        speed = float(self.bridge_time_scale_spin.value())
+        self._apply_manual_speed_to_bridge(enabled=True, show_error_dialog=False)
+        self._set_manual_speed_ui_state(True, speed)
+
     def _toggle_noa_debugger_clicked(self) -> None:
         try:
             if getattr(self.cfg.window, "native_attach", True):
@@ -3186,6 +3311,8 @@ class MainWindow(QMainWindow):
         result = detach_native_bridge(bridge_url=self.cfg.window.bridge_url)
         msg = f"[NativeBridge] {result.message}"
         if result.ok:
+            if self._manual_speed_active:
+                self._set_manual_speed_ui_state(False)
             self.append_log(f"[INFO] {msg}")
             self._log_bridge_event("INFO", msg)
             QMessageBox.information(self, "Native Bridge Detached", result.message)
@@ -3265,11 +3392,19 @@ class MainWindow(QMainWindow):
         cur_idx = self.stack.currentIndex()
         tab_name = _NAV_TABS[cur_idx] if 0 <= cur_idx < len(_NAV_TABS) else ""
         active_mode = _TAB_WORKER_MODES.get(tab_name, "maze")
-        worker = (
-            self._worker_factory(self.cfg, self.log_dir, self.verbose)
-            if self._worker_factory is not None
-            else MazeWorker(self.cfg, self.log_dir, verbose=self.verbose, mode=active_mode)
-        )
+        if self._worker_factory is not None:
+            worker = self._worker_factory(self.cfg, self.log_dir, self.verbose)
+        elif self._manual_speed_active:
+            worker = MazeWorker(
+                self.cfg,
+                self.log_dir,
+                verbose=self.verbose,
+                mode=active_mode,
+                restore_time_scale=float(self.bridge_time_scale_spin.value()),
+                restore_bypass_skip=self.bridge_bypass_skip_check.isChecked(),
+            )
+        else:
+            worker = MazeWorker(self.cfg, self.log_dir, verbose=self.verbose, mode=active_mode)
         worker.log_line.connect(self.append_log)
         worker.panel_updated.connect(self._on_panel_updated)
         worker.run_finished.connect(self._on_worker_finished)
@@ -3295,18 +3430,25 @@ class MainWindow(QMainWindow):
         self.pause_btn.setEnabled(False)
         self.stop_btn.setEnabled(False)
         self._update_start_button_for_tab(self.stack.currentIndex())
+        if self._manual_speed_active:
+            self._set_manual_speed_ui_state(True, float(self.bridge_time_scale_spin.value()))
         self.status_label.setText(f"IDLE | Finished (exit={exit_code})")
 
     def _on_worker_failed(self, err: str) -> None:
         self.pause_btn.setEnabled(False)
         self.stop_btn.setEnabled(False)
         self._update_start_button_for_tab(self.stack.currentIndex())
+        if self._manual_speed_active:
+            self._set_manual_speed_ui_state(True, float(self.bridge_time_scale_spin.value()))
         self.status_label.setText(f"ERROR | {err}")
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_stop()
             self._worker.wait(3000)
+        if self._manual_speed_active:
+            self._apply_manual_speed_to_bridge(enabled=False, show_error_dialog=False)
+            self._set_manual_speed_ui_state(False)
         super().closeEvent(event)
 
 

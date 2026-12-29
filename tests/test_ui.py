@@ -1168,6 +1168,7 @@ def test_all_tabs_fit_without_horizontal_overflow_at_960x600(tmp_path: Path, mon
             win.setting_load_btn,
             win.setting_reset_btn,
             win.bridge_bypass_skip_check,
+            win.bridge_manual_speed_btn,
             win.bridge_toggle_noa_btn,
             win.bridge_attach_native_btn,
             win.bridge_detach_native_btn,
@@ -1572,6 +1573,288 @@ def test_ui_gacha_history_dialog_filter_and_sync(tmp_path: Path):
     finally:
         dlg.close()
         app.processEvents()
+
+
+def test_manual_speed_toggle_lifecycle_and_settings_sync(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMessageBox
+    from muvluv_assist.ui import theme
+
+    app = _qt_app()
+
+    # Verify QSS checked styling exists
+    qss = theme.build_app_qss("", "", "")
+    assert "QPushButton#ActionSecondary:checked" in qss
+    assert "background-color: #06b6d4;" in qss
+    assert "QPushButton#ActionSecondary:checked:hover" in qss
+
+    cfg = AppConfig()
+    cfg.window.execution_mode = "semi_background"
+    cfg.window.battle_time_scale = 3.0
+    cfg.window.bypass_skip_lock = False
+    cfg.window.native_attach = True
+    cfg_path = tmp_path / "config.yaml"
+    save_config(cfg, cfg_path)
+
+    attach_calls: list[dict[str, object]] = []
+    config_calls: list[tuple[bool, float]] = []
+    warnings: list[tuple[str, str]] = []
+    infos: list[tuple[str, str]] = []
+
+    class _FakeBridge:
+        should_fail = False
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def apply_battle_config(self, bypass_skip_lock: bool, menu_time_scale: float):
+            if _FakeBridge.should_fail:
+                raise RuntimeError("Direct Bridge unreachable")
+            config_calls.append((bypass_skip_lock, menu_time_scale))
+            return {"ok": True}
+
+    def _fake_attach(**kwargs):
+        attach_calls.append(kwargs)
+        return SimpleNamespace(ok=True, message="Attached")
+
+    def _fake_detach(**kwargs):
+        return SimpleNamespace(ok=True, message="Detached")
+
+    monkeypatch.setattr("muvluv_assist.ui.app.DirectBridgeInputController", _FakeBridge)
+    monkeypatch.setattr("muvluv_assist.ui.app.ensure_native_bridge_attached", _fake_attach)
+    monkeypatch.setattr("muvluv_assist.ui.app.detach_native_bridge", _fake_detach)
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        staticmethod(lambda _parent, title, text: warnings.append((title, text))),
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        staticmethod(lambda _parent, title, text: infos.append((title, text))),
+    )
+
+    log_dir = tmp_path / "logs"
+    win = MainWindow(config_path=cfg_path, log_dir=log_dir)
+    try:
+        # 1. Button existence, initial OFF state, enabled only in direct_bridge mode
+        assert hasattr(win, "bridge_manual_speed_btn")
+        assert hasattr(win, "bridge_manual_speed_help")
+        assert win.bridge_manual_speed_btn.isCheckable() is True
+        assert win.bridge_manual_speed_btn.isChecked() is False
+        assert win.bridge_manual_speed_btn.text() == "Manual Play Speed-Up: OFF"
+        assert win.bridge_manual_speed_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
+        assert win.bridge_manual_speed_btn.isEnabled() is False
+
+        idx_bridge = win.execution_mode_combo.findData("direct_bridge")
+        win.execution_mode_combo.setCurrentIndex(idx_bridge)
+        app.processEvents()
+        assert win.bridge_manual_speed_btn.isEnabled() is True
+
+        # 3. Toggling ON when bridge fails reverts to OFF and shows warning
+        _FakeBridge.should_fail = True
+        win.bridge_manual_speed_btn.click()
+        app.processEvents()
+        assert win._manual_speed_active is False
+        assert win.bridge_manual_speed_btn.isChecked() is False
+        assert win.bridge_manual_speed_btn.text() == "Manual Play Speed-Up: OFF"
+        assert len(warnings) == 1
+        assert warnings[0][0] == "Manual Play Speed-Up"
+
+        # 2. Toggling ON succeeds, attaches native bridge, calls apply_battle_config, updates label & logs
+        _FakeBridge.should_fail = False
+        attach_calls.clear()
+        config_calls.clear()
+        win.bridge_manual_speed_btn.click()
+        app.processEvents()
+        assert len(attach_calls) == 1
+        assert config_calls == [(False, 3.0)]
+        assert win._manual_speed_active is True
+        assert win.bridge_manual_speed_btn.isChecked() is True
+        assert win.bridge_manual_speed_btn.text() == "Manual Play Speed-Up: ON (3.0x)"
+        assert "[ManualSpeed] Enabled (speed=3.0x, bypass_animation=False)" in win.log_output.toPlainText()
+        log_files = list(log_dir.glob("*.log"))
+        assert log_files and any("[ManualSpeed] Enabled" in p.read_text(encoding="utf-8") for p in log_files)
+
+        # 4. Changing speed spinbox or bypass checkbox while ON immediately re-applies
+        config_calls.clear()
+        win.bridge_time_scale_spin.setValue(4.5)
+        app.processEvents()
+        assert config_calls == [(False, 4.5)]
+        assert win.bridge_manual_speed_btn.text() == "Manual Play Speed-Up: ON (4.5x)"
+
+        config_calls.clear()
+        win.bridge_bypass_skip_check.setChecked(True)
+        app.processEvents()
+        assert config_calls == [(True, 4.5)]
+
+        # 5. Toggling OFF resets to (False, 1.0) and updates label
+        config_calls.clear()
+        win.bridge_manual_speed_btn.click()
+        app.processEvents()
+        assert config_calls == [(False, 1.0)]
+        assert win._manual_speed_active is False
+        assert win.bridge_manual_speed_btn.isChecked() is False
+        assert win.bridge_manual_speed_btn.text() == "Manual Play Speed-Up: OFF"
+
+        # Hint when enabling at 1.0x with bypass unchecked
+        win.bridge_time_scale_spin.setValue(1.0)
+        win.bridge_bypass_skip_check.setChecked(False)
+        win.bridge_manual_speed_btn.click()
+        app.processEvents()
+        assert "Global Speed Modifier is 1.0x" in win.log_output.toPlainText()
+
+        # 6. Switching execution mode away from direct_bridge resets speed and turns toggle OFF
+        config_calls.clear()
+        idx_semi = win.execution_mode_combo.findData("semi_background")
+        win.execution_mode_combo.setCurrentIndex(idx_semi)
+        app.processEvents()
+        assert config_calls == [(False, 1.0)]
+        assert win._manual_speed_active is False
+        assert win.bridge_manual_speed_btn.isChecked() is False
+        assert win.bridge_manual_speed_btn.isEnabled() is False
+
+        # 7. Clicking Detach Native Bridge while ON resets toggle to OFF
+        win.execution_mode_combo.setCurrentIndex(idx_bridge)
+        win.bridge_time_scale_spin.setValue(2.5)
+        win.bridge_manual_speed_btn.click()
+        app.processEvents()
+        assert win._manual_speed_active is True
+        win._detach_native_bridge_clicked()
+        assert win._manual_speed_active is False
+        assert win.bridge_manual_speed_btn.isChecked() is False
+        assert win.bridge_manual_speed_btn.text() == "Manual Play Speed-Up: OFF"
+
+        # 9. closeEvent resets speed to (False, 1.0) when manual speed is active
+        win.bridge_manual_speed_btn.click()
+        app.processEvents()
+        assert win._manual_speed_active is True
+        config_calls.clear()
+        win.close()
+        app.processEvents()
+        assert config_calls == [(False, 1.0)]
+        assert win._manual_speed_active is False
+    finally:
+        if win.isVisible():
+            win.close()
+
+
+def test_maze_worker_restores_manual_speed_in_finally(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    app = _qt_app()
+    applied_configs: list[tuple[bool, float]] = []
+
+    class _DummyWindowCtrl:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def wake_and_send_back(self):
+            pass
+
+    class _DummyBridge:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def apply_battle_config(self, bypass_skip_lock: bool, menu_time_scale: float):
+            applied_configs.append((bypass_skip_lock, menu_time_scale))
+            return {"ok": True}
+
+    class _DummyRunner:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run_loop(self, max_steps=None):
+            pass
+
+    monkeypatch.setattr("muvluv_assist.ui.app.GameWindowController", _DummyWindowCtrl)
+    monkeypatch.setattr("muvluv_assist.ui.app.OcrEngine", lambda: object())
+    monkeypatch.setattr("muvluv_assist.ui.app.DirectBridgeInputController", _DummyBridge)
+    monkeypatch.setattr(
+        "muvluv_assist.ui.app.ensure_native_bridge_attached",
+        lambda **kwargs: SimpleNamespace(ok=True, message="ok"),
+    )
+    monkeypatch.setattr("muvluv_assist.ui.app.MazeRunner", _DummyRunner)
+
+    cfg = AppConfig()
+    cfg.window.execution_mode = "direct_bridge"
+    cfg.window.dry_run = False
+    cfg.window.bypass_skip_lock = False
+    cfg.window.battle_time_scale = 3.5
+
+    # Default restore_time_scale=1.0 when manual speed is inactive
+    applied_configs.clear()
+    w_default = MazeWorker(cfg, tmp_path / "logs_default", mode="maze")
+    w_default.run()
+    assert applied_configs == [(False, 3.5), (False, 1.0)]
+
+    # Preserves manual speed when restore_time_scale and restore_bypass_skip are provided
+    applied_configs.clear()
+    w_manual = MazeWorker(
+        cfg,
+        tmp_path / "logs_manual",
+        mode="maze",
+        restore_time_scale=4.0,
+        restore_bypass_skip=True,
+    )
+    w_manual.run()
+    assert applied_configs == [(False, 3.5), (True, 4.0)]
+
+    # MainWindow.start_runner passes manual speed restore kwargs and re-syncs label on finish
+    created_workers: list[object] = []
+
+    class _FakeWorker:
+        class _Sig:
+            def __init__(self):
+                self._fns = []
+
+            def connect(self, fn):
+                self._fns.append(fn)
+
+            def emit(self, *args):
+                for fn in self._fns:
+                    fn(*args)
+
+        def __init__(self, w_cfg, log_dir, **kwargs):
+            created_workers.append((w_cfg, kwargs))
+            self.log_line = self._Sig()
+            self.panel_updated = self._Sig()
+            self.run_finished = self._Sig()
+            self.run_failed = self._Sig()
+
+        def isRunning(self):
+            return False
+
+        def start(self):
+            self.run_finished.emit(0)
+
+        def request_stop(self):
+            pass
+
+        def wait(self, _ms=0):
+            return True
+
+    monkeypatch.setattr("muvluv_assist.ui.app.MazeWorker", _FakeWorker)
+    cfg_path = tmp_path / "config.yaml"
+    save_config(cfg, cfg_path)
+    win = MainWindow(config_path=cfg_path, log_dir=tmp_path / "logs_win")
+    try:
+        win.bridge_bypass_skip_check.setChecked(True)
+        win.bridge_time_scale_spin.setValue(4.2)
+        win.bridge_manual_speed_btn.click()
+        app.processEvents()
+        assert win._manual_speed_active is True
+
+        win.start_runner()
+        app.processEvents()
+        assert len(created_workers) == 1
+        assert created_workers[0][1]["restore_time_scale"] == 4.2
+        assert created_workers[0][1]["restore_bypass_skip"] is True
+        assert win.bridge_manual_speed_btn.text() == "Manual Play Speed-Up: ON (4.2x)"
+    finally:
+        win.close()
+
 
 
 

@@ -361,6 +361,16 @@ QPushButton#ActionSecondary:hover {{
     background-color: rgba(214, 241, 252, 235);
     border-color: #06b6d4;
 }}
+QPushButton#ActionSecondary:checked {{
+    background-color: #06b6d4;
+    border: 1px solid #0891b2;
+    color: #ffffff;
+    font-weight: 700;
+}}
+QPushButton#ActionSecondary:checked:hover {{
+    background-color: #0891b2;
+    border-color: #0891b2;
+}}
 QPushButton#ActionDanger {{
     background-color: rgba(254, 226, 226, 220);
     border: 1px solid #fca5a5;
